@@ -8,6 +8,10 @@ use Illuminate\Support\Facades\DB;
 
 final class Bot
 {
+    private const STATES = ['pending' => '待领取', 'used' => '已领取', 'expired' => '已过期', 'revoked' => '已撤销'];
+
+    private const MENU_NOTE_WARNING = '这个备注和菜单名称相同，请换一个备注。';
+
     public static function receive(array $u): void
     {
         $s = Store::read('bot');
@@ -21,11 +25,12 @@ final class Bot
         if (!ctype_digit($id) || $id === '0' || !empty($from['is_bot']) || ($msg['chat']['type'] ?? '') !== 'private' || (string) ($msg['chat']['id'] ?? '') !== $id) {
             return;
         }
-        Store::locked('bot', function ($s) use ($u, $cb, $msg, $id) {
-            if (empty($s['connected'])) {
+        $epoch = $s['epoch'];
+        Store::locked('bot', function ($s) use ($u, $cb, $msg, $id, $epoch) {
+            if (empty($s['connected']) || $s['epoch'] !== $epoch) {
                 return;
             }
-            $text = trim((string) ($msg['text'] ?? ''));
+            $text = BotMenu::trimText((string) ($msg['text'] ?? ''));
             $key = $s['epoch'].':'.$u['update_id'];
             if (str_starts_with($text, '/bind ') && !$cb && empty($s['owner_id'])) {
                 Store::locked('pair', function ($pair) use ($s, $id, $text, $key) {
@@ -36,209 +41,404 @@ final class Bot
                     if (!User::where('id', $pair['admin_id'])->where('is_admin', true)->where('banned', false)->exists()) {
                         return;
                     }
-                    Store::put('bot', array_replace($s, ['owner_id' => $id, 'admin_id' => (int) $pair['admin_id']]));
+                    $s = array_replace($s, ['owner_id' => $id, 'admin_id' => (int) $pair['admin_id']]);
+                    Store::put('bot', $s);
                     Store::put('pair', []);
-                    self::send($key.':bind', $id, '绑定成功。只有此 TG 账号可以管理邀请。', [[['text' => '生成邀请', 'callback_data' => 'new'], ['text' => '最近邀请', 'callback_data' => 'recent']]]);
+                    self::dedupe($key);
+                    BotUi::ensureKeyboard($s);
+                    self::menu($key, $s, '绑定成功。只有此 Telegram 账号可以管理邀请。');
                 });
+
                 return;
             }
-            if (($s['owner_id'] ?? null) !== $id || !User::where('id', $s['admin_id'])->where('is_admin', true)->where('banned', false)->exists()) {
+            if (($s['owner_id'] ?? null) !== $id || !User::where('id', $s['admin_id'])->where('is_admin', true)->where('banned', false)->exists() || !self::dedupe($key)) {
                 return;
             }
-            if (!DB::table('friend_invite_updates')->insertOrIgnore(['id' => $key, 'created_at' => now()->timestamp])) {
-                return;
+            $action = $cb !== null ? (string) ($cb['data'] ?? '') : $text;
+            $stale = $cb !== null;
+            $refreshing = false;
+            if ($cb !== null && preg_match('/^(v[a-z0-9]{7}):(.*)$/D', $action, $matches)) {
+                $prefix = $matches[1].':';
+                $messageId = $msg['message_id'] ?? null;
+                $refreshing = BotUi::retryPending($s, $prefix, $messageId);
+                $stale = !BotUi::current($s, $prefix, $messageId);
+                $action = $matches[2];
             }
             if ($cb && isset($cb['id']) && is_string($cb['id'])) {
-                Outbox::enqueue($key.':ack', 'answerCallbackQuery', ['callback_query_id' => $cb['id']]);
+                $ack = ['callback_query_id' => $cb['id']];
+                if ($refreshing) {
+                    $ack['text'] = '正在重试显示最新步骤，旧按钮不会重复执行。';
+                } elseif ($stale) {
+                    $ack['text'] = '按钮已过时，请使用最新消息，或点「'.BotMenu::LABELS['recent'].'」刷新。';
+                } elseif ($action === 'forward_help') {
+                    $ack['text'] = '可直接转发正文。领取后链接失效，再次操作会替换正文。可从「'.BotMenu::LABELS['recent'].'」的「'.BotMenu::LABELS['pending'].'」重新打开待领取的链接。';
+                    $ack['show_alert'] = true;
+                }
+                Outbox::enqueue($key.':ack', 'answerCallbackQuery', $ack);
+            }
+            if ($cb === null && $text === '/start') {
+                BotUi::refreshKeyboard($s);
+            } else {
+                BotUi::ensureKeyboard($s);
+            }
+            if ($stale || $refreshing || ($cb !== null && $action === 'forward_help')) {
+                return;
             }
             try {
-                self::action($key, $s, $id, $cb ? (string) ($cb['data'] ?? '') : $text, $cb !== null);
+                self::action($key, $s, $action, $cb !== null);
             } catch (Failure $e) {
-                self::send($key.':error', $id, $e->reason);
+                self::menu($key, $s, $e->reason, true);
             }
         });
     }
 
-    private static function action(string $key, array $s, string $id, string $action, bool $callback): void
+    private static function dedupe(string $key): bool
     {
-        if (!$callback && !str_starts_with($action, '/')) {
-            $active = Store::read('draft:active:'.$id);
-            $draftId = $active['draft_id'] ?? '';
-            $d = $draftId ? Store::read('draft:'.$draftId) : [];
-            if (($d['owner_id'] ?? '') !== $id || ($d['epoch'] ?? '') !== $s['epoch'] || ($d['expires_at'] ?? 0) <= now()->timestamp) {
-                throw new Failure('没有等待填写备注的邀请，或操作已过期。请发送 /new 开始。');
+        return DB::table('friend_invite_updates')->insertOrIgnore(['id' => $key, 'created_at' => now()->timestamp]) === 1;
+    }
+
+    private static function button(string $text, string $action): array
+    {
+        return ['text' => $text, 'callback_data' => $action];
+    }
+
+    private static function action(string $key, array $s, string $action, bool $callback): void
+    {
+        $new = !$callback && $action === BotMenu::LABELS['new'];
+        $recent = !$callback && $action === BotMenu::LABELS['recent'];
+        if ($new || $recent) {
+            $id = self::activeId($s);
+            $draft = $id !== '' ? Store::read('draft:'.$id) : [];
+            if (self::validDraft($s, $draft) && ($draft['note'] ?? '') === '') {
+                self::saveNote($key, $s, $action);
+
+                return;
             }
-            if (trim((string) ($d['note'] ?? '')) !== '') {
-                throw new Failure('备注已填写，请使用套餐和期限按钮；发送 /cancel 取消后可重新开始。');
-            }
-            $d['note'] = self::note($action);
-            Store::put('draft:'.$draftId, $d);
-            self::catalog($key, $id, $draftId, 0);
-            return;
         }
         if ((!$callback && $action === '/cancel') || ($callback && preg_match('/^cancel:([a-f0-9]{32})$/D', $action, $cancel))) {
-            $active = Store::read('draft:active:'.$id);
-            $draftId = $active['draft_id'] ?? '';
-            if ($callback && ($cancel[1] ?? '') !== $draftId) {
-                throw new Failure('此取消按钮已过期，不影响当前邀请。');
+            if ($callback) {
+                self::draft($s, $cancel[1], true);
             }
-            self::cancelDraft($id, $s['epoch']);
-            self::send($key, $id, '已取消当前邀请操作。发送 /new 重新开始。');
-        } elseif (!$callback && ($action === '/start' || $action === '/help')) {
-            self::send($key, $id, '好友邀请：输入朋友姓名／备注，再选择套餐和期限，生成一次性注册链接。发送 /cancel 可取消当前操作。', [[['text' => '生成邀请', 'callback_data' => 'new'], ['text' => '最近邀请', 'callback_data' => 'recent']]]);
-        } elseif (($callback && $action === 'new') || (!$callback && ($action === '/new' || str_starts_with($action, '/new ')))) {
-            $note = str_starts_with($action, '/new ') ? self::note(substr($action, 5)) : '';
-            self::cancelDraft($id, $s['epoch']);
-            $draftId = bin2hex(random_bytes(16));
-            $draft = ['owner_id' => $id, 'epoch' => $s['epoch'], 'expires_at' => now()->timestamp + 1200, 'note' => $note];
-            Store::put('draft:'.$draftId, $draft);
-            Store::put('draft:active:'.$id, ['draft_id' => $draftId]);
-            if ($note === '') {
-                self::send($key, $id, "请发送朋友的姓名／备注（必填，1–120 个字符）。例如：小林。\n领取后会写入 XBoard 用户管理的备注。请在 20 分钟内完成，发送 /cancel 可取消。", [[['text' => '取消本次邀请', 'callback_data' => 'cancel:'.$draftId]]]);
-            } else {
-                self::catalog($key, $id, $draftId, 0);
+            self::cancelDraft($s);
+            self::menu($key, $s, '已取消当前邀请操作。');
+        } elseif ((!$callback && in_array($action, ['/start', '/help'], true)) || ($callback && $action === 'home')) {
+            self::menu($key, $s, '好友邀请：填写备注、选择套餐和期限，即可生成一次性注册链接。', true);
+        } elseif ($new || ($callback && $action === 'new') || (!$callback && ($action === '/new' || str_starts_with($action, '/new ')))) {
+            self::startDraft($key, $s, str_starts_with($action, '/new ') ? self::note(substr($action, 5)) : '');
+        } elseif ($callback && $action === 'repeat') {
+            $last = BotUi::last($s);
+            if (!$last) {
+                throw new Failure('没有可重复的 Telegram 邀请，请新建邀请。');
             }
-        } elseif (($callback && $action === 'recent') || (!$callback && $action === '/list')) {
-            $rows = Invitations::table()->where('created_by', $s['admin_id'])->orderByDesc('created_at')->limit(10)->get();
-            if ($rows->isEmpty()) {
-                self::send($key, $id, '还没有邀请。发送 /new 开始。');
-            } else {
-                $buttons = [];
-                foreach ($rows as $r) {
-                    $p = Invitations::present($r);
-                    $buttons[] = [['text' => mb_substr(($p['note'] ?: $p['plan_name']).' · '.$p['duration_label'].' · '.self::stateLabel($p['state']), 0, 55), 'callback_data' => 'view:'.$r->id]];
-                }
-                self::send($key, $id, '最近 10 份邀请', $buttons);
-            }
+            self::startDraft($key, $s, '', $last);
+        } elseif ($recent || ($callback && $action === 'recent') || (!$callback && $action === '/list')) {
+            self::listing($key, $s, 'pending', 1);
+        } elseif ($callback && preg_match('/^list:(pending|used|expired|revoked):([1-9][0-9]{0,8})$/D', $action, $m)) {
+            self::listing($key, $s, $m[1], (int) $m[2]);
         } elseif ($callback && preg_match('/^(view|revoke):([a-f0-9]{32})$/D', $action, $m)) {
-            $row = Invitations::table()->where('id', $m[2])->where('created_by', $s['admin_id'])->first();
-            if (!$row) {
-                throw new Failure('邀请不存在');
-            }
             if ($m[1] === 'revoke') {
-                Invitations::revoke($row->id);
+                Invitations::revoke($m[2], (int) $s['admin_id']);
             }
-            self::show($key, $id, Invitations::present(Invitations::table()->where('id', $row->id)->first()));
-        } elseif ($callback && preg_match('/^(pg|p|t|make):([a-f0-9]{32})(?::([a-z0-9_]+))?$/D', $action, $m)) {
-            $d = Store::read('draft:'.$m[2]);
-            if (($d['owner_id'] ?? '') !== $id || ($d['epoch'] ?? '') !== $s['epoch'] || ($d['expires_at'] ?? 0) <= now()->timestamp) {
-                throw new Failure('菜单已过期，请发送 /new 重新开始');
-            }
-            if (!empty($d['invitation_id'])) {
-                self::show($key, $id, Invitations::present(Invitations::table()->where('id', $d['invitation_id'])->first()));
-                return;
-            }
-            self::note((string) ($d['note'] ?? ''));
-            if ($m[1] === 'pg') {
-                self::catalog($key, $id, $m[2], max(0, (int) ($m[3] ?? 0)));
-                return;
-            }
-            if ($m[1] === 'p') {
-                $planId = (int) ($m[3] ?? 0);
-                if (!in_array($planId, Settings::get()['plan_ids'], true) || !Plan::find($planId)) {
-                    throw new Failure('套餐已不可用');
-                }
-                $d['plan_id'] = $planId;
-                unset($d['duration']);
-                Store::put('draft:'.$m[2], $d);
-                $buttons = [];
-                foreach (Duration::OPTIONS as $term => $label) {
-                    $buttons[] = [['text' => $label, 'callback_data' => 't:'.$m[2].':'.$term]];
-                }
-                self::send($key, $id, '请选择使用期限；从好友注册成功时开始计算。永久沿用 XBoard 不自动重置流量的行为。', $buttons);
-            } elseif ($m[1] === 't') {
-                $term = $m[3] ?? '';
-                Duration::expires($term);
-                if (empty($d['plan_id'])) {
-                    throw new Failure('请先选择套餐');
-                }
-                $d['duration'] = $term;
-                Store::put('draft:'.$m[2], $d);
-                self::send($key, $id, '姓名／备注：'.$d['note']."\n套餐：".(Plan::find($d['plan_id'])?->name ?? '已删除').'；期限：'.Duration::OPTIONS[$term].'。邀请 '.Settings::get()['invite_days'].' 天内有效，仅限一个新账号。', [[['text' => '确认生成邀请', 'callback_data' => 'make:'.$m[2]]]]);
-            } elseif ($m[1] === 'make') {
-                if (empty($d['plan_id']) || empty($d['duration'])) {
-                    throw new Failure('请先选择套餐和期限');
-                }
-                // The draft ID, not update_id, makes repeated button presses idempotent.
-                $p = Invitations::create((int) $s['admin_id'], $d, 'tg:'.$m[2]);
-                Store::put('draft:active:'.$id, []);
-                $d['invitation_id'] = $p['id'];
-                Store::put('draft:'.$m[2], $d);
-                self::show($key, $id, $p);
-            }
+            self::show($key, $s, self::invitation($s, $m[2]));
+        } elseif ($callback && preg_match('/^(resume|pg|p|t|make):([a-f0-9]{32})(?::([a-z0-9_]+))?$/D', $action, $m)) {
+            self::draftAction($key, $s, $m[2], $m[1], $m[3] ?? '');
+        } elseif (!$callback && !str_starts_with($action, '/')) {
+            self::saveNote($key, $s, $action);
         } else {
-            self::send($key, $id, '发送 /new，按提示输入必填备注，再选择套餐和期限；/cancel 取消当前操作，/list 查看最近邀请。');
+            self::menu($key, $s, '点「'.BotMenu::LABELS['new'].'」或「'.BotMenu::LABELS['recent'].'」开始，发送 /cancel 可取消。', true);
         }
+    }
+
+    private static function saveNote(string $key, array $s, string $text): void
+    {
+        $id = self::activeId($s);
+        $draft = self::draft($s, $id, true);
+        if (trim((string) ($draft['note'] ?? '')) !== '') {
+            throw new Failure('备注已填写，请继续选择套餐和期限，或发送 /cancel 取消。');
+        }
+        if (BotMenu::reserved($text, (int) $s['admin_id'])) {
+            self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
+
+            return;
+        }
+        $draft['note'] = self::note($text);
+        if (($draft['mode'] ?? 'new') === 'repeat') {
+            self::create($key, $s, $id, $draft);
+        } else {
+            Store::put('draft:'.$id, $draft);
+            self::catalog($key, $s, $id, 0);
+        }
+    }
+
+    private static function menu(string $key, array $s, string $text, bool $resume = false): void
+    {
+        $buttons = [[self::button(BotMenu::LABELS['new'], 'new'), self::button(BotMenu::LABELS['recent'], 'recent')]];
+        if (BotUi::last($s) !== null) {
+            $buttons[] = [self::button(BotMenu::LABELS['repeat'], 'repeat')];
+        }
+        if ($resume && ($id = self::activeId($s)) !== '' && self::validDraft($s, Store::read('draft:'.$id))) {
+            $buttons[] = [self::button(BotMenu::LABELS['resume'], 'resume:'.$id)];
+        }
+        BotUi::render($s, $key, $text, $buttons);
+    }
+
+    private static function startDraft(string $key, array $s, string $note, ?array $last = null): void
+    {
+        $collision = $note !== '' && BotMenu::reserved($note, (int) $s['admin_id']);
+        if ($collision) {
+            $id = self::activeId($s);
+            $active = $id !== '' ? Store::read('draft:'.$id) : [];
+            if (self::validDraft($s, $active)) {
+                if (($active['note'] ?? '') !== '') {
+                    self::menu($key, $s, self::MENU_NOTE_WARNING.' 发送 /new 新备注可重新开始。', true);
+                } else {
+                    self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
+                }
+
+                return;
+            }
+            $note = '';
+        }
+        self::cancelDraft($s);
+        $id = bin2hex(random_bytes(16));
+        $draft = ['owner_id' => $s['owner_id'], 'epoch' => $s['epoch'], 'expires_at' => now()->timestamp + 1200, 'note' => $note, 'mode' => $last === null ? 'new' : 'repeat'] + ($last ?? []);
+        Store::put('draft:'.$id, $draft);
+        Store::put('draft:active:'.$s['owner_id'], ['draft_id' => $id]);
+        if ($collision) {
+            self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
+        } else {
+            self::resume($key, $s, $id, $draft);
+        }
+    }
+
+    private static function notePrompt(string $key, array $s, string $id, string $text): void
+    {
+        BotUi::render($s, $key, $text, [[self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)]]);
+    }
+
+    private static function resume(string $key, array $s, string $id, array $draft): void
+    {
+        if ((string) ($draft['note'] ?? '') === '') {
+            $hint = ($draft['mode'] ?? 'new') === 'repeat' ? '将沿用上次的套餐和使用期限，收到新备注后即尝试生成。' : '填写后请选择赠送套餐。';
+            self::notePrompt($key, $s, $id, "请发送朋友的姓名／备注（必填，1–120 个字符）。\n{$hint}\n备注会写入 XBoard 用户管理，请在 20 分钟内完成。");
+        } elseif (!empty($draft['duration'])) {
+            self::confirm($key, $s, $id, $draft);
+        } elseif (!empty($draft['plan_id'])) {
+            self::terms($key, $s, $id);
+        } else {
+            self::catalog($key, $s, $id, 0);
+        }
+    }
+
+    private static function draftAction(string $key, array $s, string $id, string $action, string $value): void
+    {
+        $d = self::draft($s, $id);
+        if (!empty($d['invitation_id'])) {
+            self::show($key, $s, self::invitation($s, $d['invitation_id']));
+
+            return;
+        }
+        if ($action === 'resume') {
+            self::resume($key, $s, $id, $d);
+
+            return;
+        }
+        if (($d['mode'] ?? 'new') === 'repeat') {
+            throw new Failure('请发送新备注以继续，或发送 /cancel 取消。');
+        }
+        self::note((string) ($d['note'] ?? ''));
+        if ($action === 'pg') {
+            self::catalog($key, $s, $id, (int) $value);
+        } elseif ($action === 'p') {
+            $planId = (int) $value;
+            if (!in_array($planId, Settings::get()['plan_ids'], true) || !Plan::find($planId)) {
+                throw new Failure('套餐已不可用，请重新选择。');
+            }
+            $d['plan_id'] = $planId;
+            unset($d['duration']);
+            Store::put('draft:'.$id, $d);
+            self::terms($key, $s, $id);
+        } elseif ($action === 't') {
+            Duration::expires($value);
+            if (empty($d['plan_id'])) {
+                throw new Failure('请先选择套餐');
+            }
+            $d['duration'] = $value;
+            Store::put('draft:'.$id, $d);
+            self::confirm($key, $s, $id, $d);
+        } elseif ($action === 'make') {
+            if (empty($d['plan_id']) || empty($d['duration'])) {
+                throw new Failure('请先选择套餐和期限');
+            }
+            self::create($key, $s, $id, $d);
+        }
+    }
+
+    private static function create(string $key, array $s, string $id, array $draft): void
+    {
+        $invite = Invitations::create((int) $s['admin_id'], ['plan_id' => $draft['plan_id'], 'duration' => $draft['duration'], 'note' => $draft['note']], 'tg:'.$id);
+        Store::put('draft:active:'.$s['owner_id'], []);
+        $draft['invitation_id'] = $invite['id'];
+        Store::put('draft:'.$id, $draft);
+        BotUi::remember($s, (int) $invite['plan_id'], $invite['duration']);
+        self::show($key, $s, $invite, true);
     }
 
     private static function note(string $value): string
     {
-        $note = trim($value);
+        $note = BotMenu::trimText($value);
         if ($note === '' || mb_strlen($note) > 120 || preg_match('/[\x00-\x1f\x7f]/', $note)) {
             throw new Failure('请发送 1–120 个字符的单行姓名／备注，不能留空；发送 /cancel 可取消。');
         }
+
         return $note;
     }
 
-    private static function cancelDraft(string $id, string $epoch): void
+    private static function activeId(array $s): string
     {
-        $active = Store::read('draft:active:'.$id);
-        $draftId = $active['draft_id'] ?? '';
-        if ($draftId) {
-            $draft = Store::read('draft:'.$draftId);
-            if (($draft['owner_id'] ?? '') === $id && ($draft['epoch'] ?? '') === $epoch && empty($draft['invitation_id'])) {
-                $draft['expires_at'] = 0;
-                Store::put('draft:'.$draftId, $draft);
-            }
-        }
-        Store::put('draft:active:'.$id, []);
+        return Store::read('draft:active:'.$s['owner_id'])['draft_id'] ?? '';
     }
 
-    private static function catalog(string $key, string $id, string $draft, int $page): void
+    private static function validDraft(array $s, array $d): bool
+    {
+        return ($d['owner_id'] ?? null) === $s['owner_id'] && ($d['epoch'] ?? null) === $s['epoch'] && ($d['expires_at'] ?? 0) > now()->timestamp;
+    }
+
+    private static function draft(array $s, string $id, bool $activeOnly = false): array
+    {
+        $draft = $id !== '' ? Store::read('draft:'.$id) : [];
+        $completed = !empty($draft['invitation_id']);
+        if (!self::validDraft($s, $draft) || ($completed ? $activeOnly : self::activeId($s) !== $id)) {
+            throw new Failure('邀请草稿已过期或不再是当前操作，请点「'.BotMenu::LABELS['new'].'」开始。');
+        }
+
+        return $draft;
+    }
+
+    private static function cancelDraft(array $s): void
+    {
+        $id = self::activeId($s);
+        if ($id !== '') {
+            $draft = Store::read('draft:'.$id);
+            if (self::validDraft($s, $draft) && empty($draft['invitation_id'])) {
+                $draft['expires_at'] = 0;
+                Store::put('draft:'.$id, $draft);
+            }
+        }
+        Store::put('draft:active:'.$s['owner_id'], []);
+    }
+
+    private static function catalog(string $key, array $s, string $id, int $page): void
     {
         $plans = Plan::whereIn('id', Settings::get()['plan_ids'])->orderBy('sort')->orderBy('id')->get();
         if ($plans->isEmpty()) {
             throw new Failure('请先在管理后台选择允许赠送的套餐');
         }
+        $page = max(0, min($page, intdiv($plans->count() - 1, 12)));
         $buttons = [];
         foreach ($plans->slice($page * 12, 12) as $p) {
-            $buttons[] = [['text' => mb_substr($p->name, 0, 50), 'callback_data' => 'p:'.$draft.':'.$p->id]];
+            $buttons[] = [self::button(BotMenu::plan($p->name), 'p:'.$id.':'.$p->id)];
         }
+        $nav = [];
         if ($page > 0) {
-            $buttons[] = [['text' => '上一页', 'callback_data' => 'pg:'.$draft.':'.($page - 1)]];
+            $nav[] = self::button(BotMenu::LABELS['previous'], 'pg:'.$id.':'.($page - 1));
         }
         if ($plans->count() > ($page + 1) * 12) {
-            $buttons[] = [['text' => '下一页', 'callback_data' => 'pg:'.$draft.':'.($page + 1)]];
+            $nav[] = self::button(BotMenu::LABELS['next'], 'pg:'.$id.':'.($page + 1));
         }
-        self::send($key, $id, '请选择赠送套餐', $buttons);
+        if ($nav) {
+            $buttons[] = $nav;
+        }
+        $buttons[] = [self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)];
+        BotUi::render($s, $key, '请选择赠送套餐', $buttons);
     }
 
-    private static function show(string $key, string $id, array $p): void
+    private static function terms(string $key, array $s, string $id): void
     {
-        $text = ($p['note'] ? $p['note']."\n" : '').$p['plan_name'].' · '.$p['duration_label'].' · '.self::stateLabel($p['state']);
         $buttons = [];
-        if ($p['url']) {
-            $text .= "\n\n".$p['url']."\n\n请将链接发给朋友注册。";
-            if (mb_strlen($p['url']) <= 256) {
-                $buttons[] = [['text' => '复制邀请链接', 'copy_text' => ['text' => $p['url']]]];
+        foreach (array_keys(Duration::OPTIONS) as $term) {
+            $buttons[] = [self::button(BotMenu::term($term), 't:'.$id.':'.$term)];
+        }
+        BotUi::render($s, $key, '请选择使用期限；从好友注册成功时开始计算。永久沿用 XBoard 不自动重置流量的行为。', $buttons);
+    }
+
+    private static function confirm(string $key, array $s, string $id, array $draft): void
+    {
+        $plan = Plan::find($draft['plan_id'])?->name ?? '已删除';
+        $text = '姓名／备注：'.$draft['note']."\n套餐：".$plan.'；期限：'.Duration::OPTIONS[$draft['duration']].'。邀请 '.Settings::get()['invite_days'].' 天内有效，仅限一个新账号。';
+        BotUi::render($s, $key, $text, [[self::button(BotMenu::LABELS['confirm'], 'make:'.$id)], [self::button(BotMenu::LABELS['reselect'], 'pg:'.$id.':0'), self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)]]);
+    }
+
+    private static function listing(string $key, array $s, string $status, int $page): void
+    {
+        $now = now()->timestamp;
+        $adminId = (int) $s['admin_id'];
+        $list = Invitations::page($adminId, $status, $page, 8, $now);
+        $last = max(1, intdiv($list['total'] + 7, 8));
+        if ($page > $last) {
+            $page = $last;
+            $list = Invitations::page($adminId, $status, $page, 8, $now);
+        }
+        $buttons = [[self::button(BotMenu::LABELS['pending'], 'list:pending:1'), self::button(BotMenu::LABELS['used'], 'list:used:1'), self::button(BotMenu::LABELS['expired'], 'list:expired:1')]];
+        if ($status === 'expired') {
+            $buttons[] = [self::button(BotMenu::LABELS['revoked'], 'list:revoked:1')];
+        }
+        foreach ($list['rows'] as $row) {
+            $p = Invitations::present($row, $now);
+            $label = BotMenu::invite($p['id'], $p['note'] ?: $p['plan_name'], $p['duration']);
+            $line = [self::button($label, 'view:'.$p['id'])];
+            if (in_array($p['state'], ['pending', 'expired'], true)) {
+                $line[] = self::button(BotMenu::LABELS['revoke'], 'revoke:'.$p['id']);
             }
-            $buttons[] = [['text' => '撤销此邀请', 'callback_data' => 'revoke:'.$p['id']]];
+            $buttons[] = $line;
         }
-        self::send($key, $id, $text, $buttons);
+        $nav = [];
+        if ($page > 1) {
+            $nav[] = self::button(BotMenu::LABELS['previous'], 'list:'.$status.':'.($page - 1));
+        }
+        if ($page < $last) {
+            $nav[] = self::button(BotMenu::LABELS['next'], 'list:'.$status.':'.($page + 1));
+        }
+        if ($nav) {
+            $buttons[] = $nav;
+        }
+        $buttons[] = [self::button(BotMenu::LABELS['home'], 'home')];
+        BotUi::render($s, $key, '最近邀请 · '.self::STATES[$status]."\n共 {$list['total']} 条 · 第 {$page}/{$last} 页", $buttons);
     }
 
-    private static function stateLabel(string $s): string
+    private static function invitation(array $s, string $id): array
     {
-        return ['pending' => '待领取', 'used' => '已领取', 'revoked' => '已撤销', 'expired' => '已过期'][$s];
+        $row = Invitations::table()->where('id', $id)->where('created_by', $s['admin_id'])->first();
+        if (!$row) {
+            throw new Failure('邀请不存在', 404);
+        }
+
+        return Invitations::present($row);
     }
 
-    private static function send(string $key, string $id, string $text, array $buttons = []): void
+    private static function show(string $key, array $s, array $p, bool $created = false): void
     {
-        $data = ['chat_id' => $id, 'text' => $text, 'link_preview_options' => ['is_disabled' => true]];
-        if ($buttons) {
-            $data['reply_markup'] = ['inline_keyboard' => $buttons];
+        $buttons = [];
+        $text = '套餐：'.$p['plan_name']."\n使用期限：".$p['duration_label'].'（领取起算）';
+        if ($p['url']) {
+            $text .= "\n邀请有效至：".gmdate('Y-m-d H:i:s', (int) $p['expires_at'])." UTC\n一次性注册链接：\n".$p['url'];
+            if (mb_strlen($p['url']) <= 256) {
+                $buttons[] = [['text' => BotMenu::LABELS['copy'], 'copy_text' => ['text' => $p['url']]]];
+            }
+            // Keep the notice in button text, leaving the body ready to forward.
+            $buttons[] = [self::button(BotMenu::LABELS['forward_help'], 'forward_help')];
+        } else {
+            $text .= "\n状态：".self::STATES[$p['state']];
         }
-        Outbox::enqueue($key, 'sendMessage', $data);
+        if (in_array($p['state'], ['pending', 'expired'], true)) {
+            $buttons[] = [self::button(BotMenu::LABELS['revoke'], 'revoke:'.$p['id'])];
+        }
+        if ($created) {
+            $buttons[] = [self::button(BotMenu::LABELS['repeat'], 'repeat')];
+        }
+        $status = $p['state'] === 'revoked' ? 'expired' : $p['state'];
+        $buttons[] = [self::button(BotMenu::LABELS['recent'], 'list:'.$status.':1'), self::button(BotMenu::LABELS['home'], 'home')];
+        BotUi::render($s, $key, $text, $buttons);
     }
 
     public static function notifyClaim(object $invite, User $user): void
@@ -248,6 +448,7 @@ final class Bot
             return;
         }
         $d = Store::unpack($invite->details);
-        self::send('claim:'.$invite->id, $s['owner_id'], '好友邀请已领取：'.($d['note'] ?: '未填写备注').'；套餐 '.(Plan::find($invite->plan_id)?->name ?? '').'；期限 '.Duration::OPTIONS[$invite->duration].'。领取账号可在后台查看。');
+        $text = '好友邀请已领取：'.($d['note'] ?: '未填写备注').'；套餐 '.(Plan::find($invite->plan_id)?->name ?? '').'；期限 '.Duration::OPTIONS[$invite->duration].'。领取账号可在后台查看。';
+        Outbox::enqueue('claim:'.$invite->id, 'sendMessage', ['chat_id' => $s['owner_id'], 'text' => $text, 'link_preview_options' => ['is_disabled' => true]]);
     }
 }

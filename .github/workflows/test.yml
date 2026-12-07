@@ -31,10 +31,14 @@ jobs:
       - run: npm ci
       - run: composer format:check
       - run: npm run format:check
-      - run: python3 tools/build.py --check
+      - name: Test the packaged plugin
+        run: |
+          python3 tools/build.py --check --package
+          version=$(php -r 'echo json_decode(file_get_contents("FriendInvite/config.json"), true)["version"];')
+          mv FriendInvite "$RUNNER_TEMP/FriendInvite-source"
+          python3 -m zipfile -e "dist/$version/FriendInvite-$version.zip" .
       - run: composer test
       - run: npm test
       - run: python3 -m unittest discover -s tests -p 'test_publish.py' -v
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
-      - run: python3 tools/build.py --package

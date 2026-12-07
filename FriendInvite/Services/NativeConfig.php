@@ -4,7 +4,7 @@ namespace Plugin\FriendInvite\Services;
 
 use App\Services\Plugin\PluginConfigService;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
+use Symfony\Component\HttpFoundation\Exception\SuspiciousOperationException;
 
 final class NativeConfig extends PluginConfigService
 {
@@ -23,26 +23,32 @@ final class NativeConfig extends PluginConfigService
 
     public function getConfig(string $code): array
     {
-        $c = $this->inner->getConfig($code);
-        if ($code === Settings::CODE && Settings::enabled() && isset($c['console_open'])) {
-            $c['console_open']['value'] = ConsoleAccess::status()['open'];
-            $c['console_open']['description'] = '控制台地址：'.self::origin(request()).'/plugins/friend_invite/console.html 。开启并保存后复制打开；需要同域管理员登录。关闭网页管理不影响 TG 或已发邀请。';
+        $config = $this->inner->getConfig($code);
+        if ($code !== Settings::CODE || !isset($config['console_url'])) {
+            return $config;
         }
-        return $c;
+
+        $config['console_url']['value'] = '';
+        $request = app()->bound('request') ? app('request') : null;
+        if ($request instanceof Request && Settings::enabled()) {
+            try {
+                $config['console_url']['value'] = self::origin($request).'/plugins/'.Settings::CODE.'/console.html';
+            } catch (SuspiciousOperationException) {
+                // An invalid request host should not break the config form.
+            }
+        }
+        return $config;
     }
 
     public function updateConfig(string $code, array $config): bool
     {
-        if ($code !== Settings::CODE) {
-            return $this->inner->updateConfig($code, $config);
-        }
-        return ConsoleAccess::serialize(fn () => DB::transaction(function () use ($code, $config) {
-            $ok = $this->inner->updateConfig($code, $config);
-            if ($ok && $code === Settings::CODE && Settings::enabled()) {
-                ConsoleAccess::setOpen(filter_var($config['console_open'] ?? false, FILTER_VALIDATE_BOOLEAN));
+        if ($code === Settings::CODE) {
+            unset($config['console_url']);
+            if (!$config) {
+                return true;
             }
-            return $ok;
-        }));
+        }
+        return $this->inner->updateConfig($code, $config);
     }
 
     public function getDbConfig(string $code): array

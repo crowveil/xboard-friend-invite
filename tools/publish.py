@@ -219,7 +219,7 @@ def publish(check_only=False):
     tag = f"v{version}"
     tag_ref = api_optional(f"repos/{REPO}/git/ref/tags/{tag}") if head else None
     existing = api_optional(f"repos/{REPO}/releases/tags/{tag}") if head else None
-    if existing and not existing.get("draft", False) and not check_only:
+    if existing and not existing.get("draft", False):
         raise PublishError("版本已经发布；请递增版本号，不会覆盖旧版本。")
 
     with tempfile.TemporaryDirectory(prefix="friend-invite-publish-") as directory:

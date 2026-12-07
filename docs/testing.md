@@ -1,64 +1,29 @@
-# 0.1.2 测试记录
+# 测试与构建
 
-## 环境与边界
+本项目维护当前版本的全新安装和日常使用。从旧版迁移、数据转换和兼容性验证由站点管理员自行处理。
 
-- PHP 8.3.6、Laravel 12.69.2、PHPUnit 11.5.56、SQLite。
-- jsdom 26.1.0；浏览器脚本使用 Playwright。
-- XBoard 样本固定为 `4f48e61a2cbc6db5338872b6bdb45ef954ec1256`，原始文件随源码保存在 `tests/upstream/`。
-- 无生产站点访问、无真实用户凭据、无真实 Telegram 消息或 Webhook 修改。
+在源码仓库使用 PHP 8.3（含 `mbstring` 和 `pdo_sqlite`）、Composer、Node.js 22、Python 3 和 Git。与 GitHub Actions 相同的检查可在 Linux 下执行。
 
-## 已完成
+```bash
+composer install
+npm ci
+composer format:check
+npm run format:check
+python3 tools/build.py --check
+composer test
+npm test
+python3 -m unittest discover -s tests -p 'test_publish.py' -v
+npx playwright install --with-deps chromium
+npm run test:browser
+python3 tools/build.py --check --package
+```
 
-本次通过 **54 项后端测试、292 个断言**、实际页面脚本的 DOM 交互测试，以及 **16 项发布流程测试**。PHP 与前端格式检查、资源版本检查和 ZIP 打包检查也已通过。
+修改控制台的 JS 或 CSS 后，先执行 `python3 tools/build.py` 更新页面中的文件摘要。打包结果位于 `dist/<版本>/`，包括插件 ZIP、源码 ZIP 和 `SHA256SUMS`。
 
-后端测试覆盖：
+## 验证范围
 
-- 原生 PluginManager 安装、迁移、静态资源发布、InitializePlugins 和 ServiceProvider 装饰器接入。
-- 管理员与普通用户隔离，后台限时开放、过期和关闭。
-- 配置弹窗动态生成当前站点地址。
-- 全部五种期限、月底和闰日处理、套餐字段继承、客户端篡改套餐参数无效。
-- 原生人机验证、邮箱验证、重复邮箱与注册钩子保留。
-- 邀请只能领取一次、过期与撤销、套餐容量及可用性检查。
-- 原生用户保存后失败、套餐保存失败的事务回滚。
-- 两个独立 PHP 进程同时领取同一邀请，只产生一个新账号和一个核销记录。
-- 原生 UserObserver 提交后触发节点同步、TrafficResetService 计算后续重置；回滚不触发提交后任务。
-- TG 专属 Token、WebHook secret、绑定指令失效／重放、未授权账号与群聊拒绝。
-- TG 套餐／五种期限按钮、重复更新去重、重复点击幂等、旧草稿不能更改已发邀请。
-- 领取通知入队、发送失败重试与解除绑定后不发送旧消息。
-- 敏感字段不出现在诊断导出，Debug 到期关闭。
-- 卸载迁移保留记录，重新迁移可复用数据表。
-
-DOM 测试运行实际 HTML/JS，验证五种期限、套餐复选框、文本安全渲染、网络失败重试复用请求 ID、复制链接、绑定指令和关闭清空数据。
-
-TG 引导新增回归覆盖实际 `/new` → 文本备注 → 套餐 → 期限 → 生成 → 注册备注的完整链路，以及必填、长度、单行限制、取消、重启草稿、旧取消按钮、过期、解绑、非绑定发送者和重复更新。
-
-0.1.2 回归验证邀请备注写入用户、拒绝申请人篡改、空值不写入、保留已有备注、拒绝重复领取和备注写入失败时整体回滚。用户备注使用基线 XBoard 管理请求 `app/Http/Requests/Admin/UserUpdate.php` 定义的 `remarks` 字段；测试数据库明确建模此字段，不修改上游样本。
-
-0.1.1 新增回归覆盖：静态资源目录恢复与显式修复、过期配置修订号拒绝覆盖、Debug 配置保护、数据库日志不可用时的脱敏文件兜底、管理异常诊断编号、TG 连接及断开失败后恢复、待恢复期间暂停消息、失败消息权限复核、解除绑定后旧状态失效、清除无法恢复的本地连接。管理门禁验证远端操作不再处于外层数据库事务中。
-
-新增 DOM 测试覆盖启动失败分类、TG 操作后保留设置草稿、保存冲突、保存后关闭／放弃后关闭／继续编辑、Bot Token 草稿保护和跨标签页撤销访问。完整浏览器布局仍需工作流验证。
-
-## 发布流程测试
-
-运行 `python3 -m unittest discover -s tests -p 'test_publish.py' -v`，仅需 Python 标准库和 Git。
-
-- 新仓库与已存在空仓库的首次发布；`--check` 不进行远端写入。
-- 真实 Git 的仓库本地身份检查、首次提交与普通推送。
-- Tests 失败时停止；推送后重试不重复创建提交。
-- Actions 使用的不带 `.git` 的 origin；拒绝其他仓库、额外推送地址和异常 URL 重写。
-- 首次发布基准保护；拒绝用改动后的旧源码直接覆盖远端。
-- 只发布指定 SHA 的成功测试结果；较新的失败结果、其他分支或其他提交不能通过。
-- 使用真实构建产物创建标签、生成草稿、上传中断后续传及附件 SHA256 比对。
-- 已正式发布的版本不可覆盖；不可变 Release 重跑只验证相同附件。
-- 源码 ZIP 包含发布脚本和工作流，不包含嵌套 ZIP、Git 历史或运行数据。
-
-测试使用临时工作仓库和本地裸仓库；Git 与 ZIP 构建实际执行，GitHub API 与网络传输使用模拟。未创建真实 GitHub 仓库或发布 Release。测试固定使用独立的首次发布样本，并覆盖以既有 main 为基准的补丁发布及中断重试；不修改生产仓库。
-
-## 尚需目标环境验证
-
-- 实际 XBoard 镜像、真实 MySQL/InnoDB 部署和常驻进程刷新。
-- 真实 Telegram Bot Token、域名 HTTPS、反向代理、Webhook 可达性和网络。
-- 自定义主题的注册链接参数、真实客户端节点可用性。
-- 完整浏览器布局测试：本次开发环境浏览器启动失败，未完成本地运行。Tests 工作流会安装 Chromium 与运行依赖并执行 `npm run test:browser`，通过后才允许发布。
-
-测试不把模拟 Telegram 响应当作真实连通结果，也不把 SQLite 并发测试当作所有数据库后端的并发保证。部署后按 `docs/operations.md` 的步骤完成一次真实注册和一次机器人邀请即可形成验收闭环。
+- GitHub Actions 先核对控制台资源摘要并构建安装包，随后从安装 ZIP 解压 `FriendInvite/`，用包内的插件运行下面的测试。在空 SQLite 库中验证建表与启用后，可以沿用同一安装检查邀请创建、注册领取和领取通知。[Tests 工作流](../.github/workflows/test.yml)
+- PHPUnit 在 Laravel 12 与 SQLite 上加载固定版本的 XBoard 注册服务、用户观察者和管理中间件，验证一次性领取、事务回滚、并发注册、权限、套餐期限和邀请备注。原生接口的测试样本见[来源说明](../tests/upstream/README.md)。
+- 机器人测试用模拟的 Telegram 响应验证绑定、私聊发邀、快捷复用、重复投递和断线恢复。DOM 与 Chromium 测试加载实际控制台，检查页面、邀请状态筛选和设置交互。
+- 本地原生注册样本对应 `4f48e61`，本版 XBoard 构建基线为 `d826a3b`。发布测试使用临时 Git 仓库及模拟的 GitHub API，验证发布基准、身份、重试和附件校验。
+- 在目标站点检查真实数据库、常驻进程、注册链接主题和 Telegram Webhook，步骤见[运行与验收](operations.md)。

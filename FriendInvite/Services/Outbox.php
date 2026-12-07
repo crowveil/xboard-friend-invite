@@ -7,15 +7,34 @@ use Illuminate\Support\Facades\DB;
 
 final class Outbox
 {
-    public static function enqueue(string $key, string $method, array $data): void
+    public static function enqueue(string $key, string $method, array $data, ?array $ui = null): void
     {
         $s = Store::read('bot');
         if (empty($s['connected']) || empty($s['owner_id'])) {
             return;
         }
-        DB::table('friend_invite_outbox')->insertOrIgnore(['id' => hash('sha256', $s['epoch'].':'.$key), 'epoch' => $s['epoch'],
-            'payload' => Store::pack(['method' => $method, 'data' => $data, 'owner_id' => $s['owner_id'], 'admin_id' => $s['admin_id']]),
-            'available_at' => now()->timestamp, 'created_at' => now()->timestamp]);
+        $payload = ['method' => $method, 'data' => $data, 'owner_id' => $s['owner_id'], 'admin_id' => $s['admin_id']];
+        if ($ui !== null) {
+            $payload['ui'] = $ui;
+        }
+        $id = hash('sha256', $s['epoch'].':'.$key);
+        $now = now()->timestamp;
+        $entry = ['epoch' => $s['epoch'], 'payload' => Store::pack($payload), 'available_at' => $now, 'created_at' => $now];
+        if (($ui['kind'] ?? null) === 'keyboard') {
+            DB::table('friend_invite_outbox')->where('id', $id)
+                ->where(fn ($q) => $q->whereNotNull('sent_at')->orWhere('attempts', '>=', 6))
+                ->where(fn ($q) => $q->whereNull('lease')->orWhere('available_at', '<=', $now))
+                ->update($entry + ['attempts' => 0, 'lease' => null, 'sent_at' => null]);
+        }
+        DB::table('friend_invite_outbox')->insertOrIgnore(['id' => $id] + $entry);
+    }
+
+    public static function wakeScreen(string $key, string $epoch): void
+    {
+        $now = now()->timestamp;
+        DB::table('friend_invite_outbox')->where('id', hash('sha256', $epoch.':'.$key))->whereNull('sent_at')
+            ->where(fn ($q) => $q->whereNull('lease')->orWhere('available_at', '<=', $now))
+            ->update(['available_at' => $now, 'lease' => null, 'attempts' => DB::raw('CASE WHEN attempts >= 6 THEN 0 ELSE attempts END')]);
     }
 
     public static function manage(string $action, ?string $id = null): array
@@ -36,7 +55,7 @@ final class Outbox
                     throw new Failure('消息所属绑定已失效，请丢弃此消息', 409);
                 }
                 if (!User::where('id', $p['admin_id'])->where('is_admin', true)->where('banned', false)->exists()) {
-                    throw new Failure('消息所属管理员已失效', 403);
+                    throw new Failure('消息所属管理员已失效，请丢弃此消息', 409);
                 }
                 DB::table('friend_invite_outbox')->where('id', $id)->update(['attempts' => 0, 'available_at' => now()->timestamp, 'lease' => null]);
             });
@@ -64,7 +83,10 @@ final class Outbox
                 return;
             }
             try {
-                Store::locked('bot', function ($s) use ($row) {
+                Store::locked('bot', function ($s) use ($row, $lease) {
+                    if (!DB::table('friend_invite_outbox')->where('id', $row->id)->where('lease', $lease)->whereNull('sent_at')->exists()) {
+                        return;
+                    }
                     if (!empty($s['pending'])) {
                         throw new Failure('TG_OPERATION_PENDING', 409);
                     }
@@ -72,7 +94,11 @@ final class Outbox
                     $valid = !empty($s['connected']) && $row->epoch === $s['epoch'] && ($s['owner_id'] ?? null) === $p['owner_id'] && ($s['admin_id'] ?? null) === $p['admin_id']
                         && User::where('id', $p['admin_id'])->where('is_admin', true)->where('banned', false)->exists();
                     if ($valid) {
-                        Telegram::call($s['token'], $p['method'], $p['data']);
+                        if (isset($p['ui'])) {
+                            BotUi::deliver($s, $p);
+                        } else {
+                            Telegram::call($s['token'], $p['method'], $p['data']);
+                        }
                     }
                 });
                 DB::table('friend_invite_outbox')->where('id', $row->id)->where('lease', $lease)->update(['sent_at' => now()->timestamp, 'lease' => null]);

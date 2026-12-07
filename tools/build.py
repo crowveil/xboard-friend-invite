@@ -35,6 +35,7 @@ EXCLUDED = {
     "node_modules",
     "vendor",
     ".git",
+    ".local",
     ".phpunit.cache",
 }
 EXTENSIONS = {".php", ".js", ".cjs", ".css", ".html", ".json", ".py", ".md", ".yml"}
@@ -86,9 +87,9 @@ def main():
     html_path = PLUGIN / "resources/assets/console.html"
     original = html_path.read_text()
     html = original
-    for filename in ("console.js", "console.css"):
+    for filename in ("kit.css", "kit.js", "console.css", "console.js"):
         html, count = re.subn(
-            re.escape(filename) + r'(?:\?v=[^"]+)?',
+            re.escape(filename) + r'\?v=[^"]+',
             filename + "?v=" + digest(html_path.parent / filename)[:12],
             html,
         )

@@ -4,7 +4,7 @@ namespace Plugin\FriendInvite;
 
 use App\Services\Plugin\AbstractPlugin;
 use Illuminate\Console\Scheduling\Schedule;
-use Plugin\FriendInvite\Services\{Assets, ConsoleAccess, Invitations, Maintenance, Settings};
+use Plugin\FriendInvite\Services\{Assets, Invitations, Maintenance, Settings};
 
 final class Plugin extends AbstractPlugin
 {
@@ -17,7 +17,6 @@ final class Plugin extends AbstractPlugin
 
     public function cleanup(): void
     {
-        ConsoleAccess::close();
         Invitations::revokePending();
         Assets::remove();
     }

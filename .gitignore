@@ -9,3 +9,12 @@ __pycache__/
 *.pem
 credentials*
 secrets*
+.DS_Store
+.local/
+config.local.*
+id_rsa*
+id_ed25519*
+*.p12
+*.pfx
+/.phpunit.result.cache
+/.php-cs-fixer.cache

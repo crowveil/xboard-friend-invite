@@ -79,7 +79,6 @@ final class Diagnostics
             'debug_active' => fn () => Settings::get()['debug_until'] > now()->timestamp,
             'invitation_count' => fn () => DB::table('friend_invite_invitations')->count(),
             'native_readiness' => fn () => Settings::readiness(),
-            'console_open' => fn () => ConsoleAccess::status()['open'],
             'telegram_connected' => fn () => Telegram::summary()['connected'],
             'telegram_bound' => fn () => (bool) Telegram::summary()['owner_id'],
             'failed_messages' => fn () => DB::table('friend_invite_outbox')->whereNull('sent_at')->where('attempts', '>=', 6)->count(),

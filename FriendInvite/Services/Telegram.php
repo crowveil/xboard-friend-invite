@@ -6,11 +6,24 @@ use Illuminate\Support\Facades\Http;
 
 final class Telegram
 {
+    public const EDIT_UNCHANGED = 'unchanged';
+
+    public const EDIT_ANCHOR_LOST = 'anchor_lost';
+
     public static function call(string $token, string $method, array $data = []): array
     {
         try {
             $response = Http::connectTimeout(3)->timeout(8)->asJson()->post('https://api.telegram.org/bot'.$token.'/'.$method, $data);
             if (!$response->successful() || $response->json('ok') !== true) {
+                if ($method === 'editMessageText' && $response->status() === 400 && $response->json('ok') === false && $response->json('error_code', 400) === 400) {
+                    $description = strtolower((string) $response->json('description', ''));
+                    if (str_starts_with($description, 'bad request: message is not modified')) {
+                        return ['edit_status' => self::EDIT_UNCHANGED];
+                    }
+                    if (in_array($description, ["bad request: message can't be edited", 'bad request: message to edit not found', 'bad request: message_id_invalid'], true)) {
+                        return ['edit_status' => self::EDIT_ANCHOR_LOST];
+                    }
+                }
                 Diagnostics::record('TELEGRAM_API_FAILED', ['http_status' => $response->status()], true);
                 throw new Failure('TG 请求失败，请检查 Token、服务器网络和机器人状态');
             }

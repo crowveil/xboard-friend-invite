@@ -1,6 +1,7 @@
 """Offline publishing tests using real Git repositories and real ZIP builds."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -91,6 +92,7 @@ class PublishingFlowTests(GitSandbox):
         (self.source / "RELEASE_BASE").write_text("initial\n")
         manifest = self.source / "FriendInvite/config.json"
         metadata = json.loads(manifest.read_text())
+        (self.source / "docs/releases/v0.1.0.md").write_text("# Synthetic initial release\n")
         metadata["version"] = "0.1.0"
         manifest.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
         self.exists = False
@@ -257,6 +259,7 @@ class PublishingFlowTests(GitSandbox):
         (self.source / "RELEASE_BASE").write_text(base + "\n")
         manifest = self.source / "FriendInvite/config.json"
         metadata = json.loads(manifest.read_text())
+        (self.source / "docs/releases/v0.1.1.md").write_text("# Synthetic patch release\n")
         metadata["version"] = "0.1.1"
         manifest.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n")
         with patch("builtins.input", return_value="PUBLISH v0.1.1"), patch.object(publish, "wait_for_tests"), patch.object(publish, "dispatch_release") as dispatch:
@@ -275,8 +278,9 @@ class PublishingFlowTests(GitSandbox):
     def test_published_version_is_not_overwritten(self):
         self.seed()
         self.release_state = {"draft": False}
-        with self.assertRaisesRegex(publish.PublishError, "版本已经发布"):
-            publish.publish()
+        for check_only in (True, False):
+            with self.subTest(check_only=check_only), self.assertRaisesRegex(publish.PublishError, "版本已经发布"):
+                publish.publish(check_only=check_only)
         self.assertEqual(len(self.pushes), 1)
 
     def test_real_release_draft_upload_resume_and_immutable_verification(self):
@@ -304,6 +308,14 @@ class PublishingFlowTests(GitSandbox):
             self.assertEqual(len(self.pushes), 2)  # One main push and one tag push.
             self.assertEqual(set(self.assets), {"FriendInvite-0.1.0.zip", "xboard-friend-invite-0.1.0-source.zip", "SHA256SUMS"})
             self.assertEqual(self.assets["SHA256SUMS"], (checkout / "dist/0.1.0/SHA256SUMS").read_bytes())
+            with zipfile.ZipFile(io.BytesIO(self.assets["FriendInvite-0.1.0.zip"])) as archive:
+                root = "FriendInvite/resources/assets/"
+                html = archive.read(root + "console.html").decode()
+                for name in ("kit.css", "kit.js", "console.css", "console.js"):
+                    payload = archive.read(root + name)
+                    checksum = hashlib.sha256(payload).hexdigest()[:12]
+                    self.assertEqual(html.count(f'"{name}?v={checksum}"'), 1)
+                    self.assertEqual(payload, (checkout / root / name).read_bytes())
             with zipfile.ZipFile(io.BytesIO(self.assets["xboard-friend-invite-0.1.0-source.zip"])) as archive:
                 names = archive.namelist()
                 self.assertIn("xboard-friend-invite-0.1.0/publish.sh", names)
