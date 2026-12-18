@@ -2,17 +2,21 @@
 
 use App\Models\Plan;
 use App\Models\User;
-use Illuminate\Support\Facades\{DB,Http};
+use Illuminate\Support\Facades\{Cache,DB,Http};
+use PHPUnit\Framework\Attributes\DataProvider;
 use Plugin\FriendInvite\Services\{Bot, BotMenu, BotUi, Failure, Invitations, Outbox, Settings, Store, Telegram};
 
 final class TelegramTest extends InviteTestCase
 {
+    private const WEBHOOK = 'https://panel.example.test/api/v1/friend-invite/telegram';
+
     public function testConnectUsesDedicatedBotAndSecretWebhookWithoutEchoingToken(): void
     {
         Http::fake(['*getMe' => Http::response(['ok' => true,'result' => ['is_bot' => true,'username' => 'friend_test_bot']]), '*getWebhookInfo' => Http::response(['ok' => true,'result' => ['url' => '']]), '*setWebhook' => Http::response(['ok' => true,'result' => true])]);
         $token = '123456:'.str_repeat('T', 32);
-        $s = Telegram::connect($token, 'https://panel.example.test');
+        $s = Telegram::connect($token, self::WEBHOOK);
         self::assertTrue($s['connected']);
+        self::assertSame(self::WEBHOOK, $s['webhook_url']);
         self::assertStringNotContainsString($token, json_encode($s));
         Http::assertSent(fn ($r) => str_ends_with($r->url(), '/setWebhook') && strlen($r['secret_token']) === 64 && $r['allowed_updates'] === ['message','callback_query']);
         self::assertStringNotContainsString($token, DB::table('friend_invite_state')->where('key', 'bot')->value('value'));
@@ -21,7 +25,7 @@ final class TelegramTest extends InviteTestCase
     {
         Http::fake(['*getMe' => Http::response(['ok' => true,'result' => ['is_bot' => true,'username' => 'bot']]), '*getWebhookInfo' => Http::response(['ok' => true,'result' => ['url' => 'https://other.example.test/hook']])]);
         try {
-            Telegram::connect('123456:'.str_repeat('T', 32), 'https://panel.example.test');
+            Telegram::connect('123456:'.str_repeat('T', 32), self::WEBHOOK);
             self::fail('must reject');
         } catch (Failure $e) {
             self::assertStringContainsString('其他 Webhook', $e->reason);
@@ -33,14 +37,15 @@ final class TelegramTest extends InviteTestCase
         $token = '123456:'.str_repeat('T', 32);
         $GLOBALS['test_settings']['telegram_bot_token'] = $token;
         try {
-            Telegram::connect($token, 'https://panel.example.test');
+            Telegram::connect($token, self::WEBHOOK);
             self::fail();
         } catch (Failure $e) {
             self::assertStringContainsString('独立机器人', $e->reason);
         }
         $GLOBALS['test_settings']['telegram_bot_token'] = '';
+        $GLOBALS['test_settings']['app_url'] = 'http://panel.example.test';
         try {
-            Telegram::connect($token, 'http://panel.example.test');
+            Telegram::connect($token, self::WEBHOOK);
             self::fail();
         } catch (Failure $e) {
             self::assertStringContainsString('HTTPS', $e->reason);
@@ -149,6 +154,183 @@ final class TelegramTest extends InviteTestCase
         $this->update(5, '/list');
         Outbox::flush(10);
         self::assertCount(1, Http::recorded(fn ($request) => isset($request['reply_markup']['keyboard'])));
+    }
+
+    public function testEmailIsCorrectablePrivateAndNeverReusedForRepeat(): void
+    {
+        $this->bot();
+        $GLOBALS['test_settings']['email_verify'] = true;
+        Settings::save(array_replace(Settings::get(), ['mail_enabled' => true]));
+        $calls = [];
+        app()->instance('test.invitation-mail', function () use (&$calls) {
+            $calls[] = DB::transactionLevel();
+            return ['error' => null];
+        });
+        $this->update(0, '/new 小林 first@example.test');
+        self::assertSame([], Store::read('draft:active:12345'));
+        $this->update(1, '/new 小林');
+        $draft = $this->activeDraft();
+        self::assertStringContainsString('受邀邮箱', $this->screen()['data']['text']);
+        self::assertStringContainsString('发送邀请邮件', $this->screen()['data']['text']);
+        $this->update(2, 'invalid');
+        self::assertStringContainsString('重新发送', $this->screen()['data']['text']);
+        $this->update(3, 'admin@example.test');
+        self::assertStringContainsString('已有账号', $this->screen()['data']['text']);
+        $this->update(4, 'other@example.test', false, '99999');
+        self::assertArrayNotHasKey('email', Store::read('draft:'.$draft));
+        $this->update(5, '/help');
+        $this->update(6, $this->deliveredButton('继续当前邀请'), true);
+        self::assertStringContainsString('受邀邮箱', $this->screen()['data']['text']);
+        $this->update(7, 'temporary@example.test');
+        $this->update(8, $this->deliveredButton('📦 朋友套餐'), true);
+        $this->update(9, $this->deliveredButton('🗓️ 1 年'), true);
+        $this->update(10, $this->deliveredButton('修改受邀邮箱'), true);
+        self::assertArrayNotHasKey('email', Store::read('draft:'.$draft));
+        $this->update(11, ' first@example.test ');
+        $confirm = $this->deliveredButton('✅ 确认生成邀请');
+        $this->update(12, $confirm, true);
+        $this->update(12, $confirm, true);
+        $this->update(13, $confirm, true);
+        self::assertSame([0], $calls);
+        self::assertSame(1, Invitations::table()->count());
+        self::assertSame('first@example.test', Invitations::present(Invitations::table()->first())['email']);
+        self::assertArrayNotHasKey('email', Store::read('draft:'.$draft));
+        self::assertSame(['plan_id' => 1, 'duration' => 'year'], BotUi::last(Store::read('bot')));
+        $this->button('邮件已提交');
+        $this->update(14, $this->deliveredButton('再发一个同样的'), true);
+        $this->update(15, '下一位');
+        self::assertSame(1, Invitations::table()->count());
+        self::assertStringContainsString('受邀邮箱', $this->screen()['data']['text']);
+        $this->update(16, 'second@example.test');
+        $this->update(16, 'second@example.test');
+        self::assertSame([0, 0], $calls);
+        self::assertSame(2, Invitations::table()->count());
+        $second = Invitations::table()->where('id', '!=', Store::read('draft:'.$draft)['invitation_id'])->first();
+        self::assertSame('second@example.test', Invitations::present($second)['email']);
+        self::assertStringNotContainsString('@example.test', json_encode($this->messages(), JSON_THROW_ON_ERROR));
+    }
+
+    public function testEmailRequirementIsRecheckedWhenConfirmingAnExistingDraft(): void
+    {
+        $this->bot();
+        $this->update(1, '/new 小林');
+        $this->update(2, $this->deliveredButton('📦 朋友套餐'), true);
+        $this->update(3, $this->deliveredButton('🗓️ 1 年'), true);
+        $confirm = $this->deliveredButton('✅ 确认生成邀请');
+        $GLOBALS['test_settings']['email_verify'] = true;
+        Settings::save(array_replace(Settings::get(), ['mail_enabled' => true]));
+        $this->update(4, $confirm, true);
+        self::assertStringContainsString('受邀邮箱', $this->screen()['data']['text']);
+        $this->update(5, 'friend@example.test');
+        $this->button('✅ 确认生成邀请');
+        $draft = $this->activeDraft();
+        $this->update(6, '/cancel');
+        self::assertArrayNotHasKey('email', Store::read('draft:'.$draft));
+        self::assertSame([], Store::read('draft:active:12345'));
+        self::assertSame(0, Invitations::table()->count());
+    }
+
+    public function testFailedAccessSyncRunsAfterUpdateCommitAndDoesNotReplayOrIssueACode(): void
+    {
+        $this->bot();
+        $GLOBALS['test_settings']['email_verify'] = true;
+        $account = str_repeat('a', 32);
+        Store::put('settings', array_replace(Settings::get(), ['access_enabled' => true, 'account_id' => $account,
+            'list_id' => '11111111-2222-3333-4444-555555555555']));
+        Store::put('cloudflare', ['account_id' => $account, 'token' => 'test']);
+        $calls = [];
+        Http::fake(function ($request) use (&$calls) {
+            if (str_starts_with($request->url(), 'https://api.cloudflare.com/')) {
+                $calls[] = [DB::transactionLevel(), DB::table('friend_invite_updates')->where('id', 'testepoch:4')->exists(),
+                    Store::read('draft:active:12345')];
+                return Http::response(['success' => false], 403);
+            }
+            return Http::response(['ok' => true, 'result' => ['message_id' => 42]]);
+        });
+        BotUi::remember(Store::read('bot'), 1, 'year');
+        $this->update(1, '/help');
+        Outbox::flush(50);
+        $this->update(2, $this->button('再发一个同样的'), true);
+        $this->update(3, '小林');
+        self::assertStringContainsString('受邀邮箱', $this->screen()['data']['text']);
+        self::assertStringContainsString('同步访问白名单', $this->screen()['data']['text']);
+        $this->update(4, 'friend@example.test');
+        $this->update(4, 'friend@example.test');
+        self::assertSame([[0, true, []]], $calls);
+        self::assertStringContainsString('邀请创建失败', $this->screen()['data']['text']);
+        self::assertSame(0, Invitations::table()->count());
+        self::assertSame(0, DB::table('v2_invite_code')->count());
+        self::assertStringNotContainsString('@example.test', json_encode($this->messages(), JSON_THROW_ON_ERROR));
+    }
+
+    public function testFailedMailKeepsManualLinkAndRefreshDoesNotSendAgain(): void
+    {
+        $this->bot();
+        $GLOBALS['test_settings']['email_verify'] = true;
+        Settings::save(array_replace(Settings::get(), ['mail_enabled' => true]));
+        $calls = 0;
+        app()->instance('test.invitation-mail', function () use (&$calls) {
+            $calls++;
+            return ['error' => 'rejected friend@example.test'];
+        });
+        BotUi::remember(Store::read('bot'), 1, 'month');
+        $this->update(1, '/help');
+        $this->update(2, $this->deliveredButton('再发一个同样的'), true);
+        $this->update(3, '小林');
+        $this->update(4, 'friend@example.test');
+        $this->update(5, $this->deliveredButton('邮件发送失败'), true);
+        self::assertSame(1, $calls);
+        self::assertSame(1, Invitations::table()->count());
+        self::assertStringContainsString('一次性注册链接', $this->screen()['data']['text']);
+        self::assertStringNotContainsString('@example.test', json_encode($this->messages(), JSON_THROW_ON_ERROR));
+    }
+
+    public function testDelayedTelegramMessageDropsLinkClaimedBeforeDelivery(): void
+    {
+        $this->bot();
+        $GLOBALS['test_settings']['email_verify'] = true;
+        Settings::save(array_replace(Settings::get(), ['mail_enabled' => true]));
+        BotUi::remember(Store::read('bot'), 1, 'month');
+        $this->update(1, '/help');
+        $this->update(2, $this->deliveredButton('再发一个同样的'), true);
+        $this->update(3, '小林');
+        $this->update(4, 'friend@example.test');
+        $invitation = Invitations::present(Invitations::table()->first());
+        Cache::put(App\Utils\CacheKey::get('EMAIL_VERIFY_CODE', 'friend@example.test'), '123456', 600);
+        self::assertTrue($this->register($invitation, 'friend@example.test', ['email_code' => '123456'])[0]);
+        Outbox::flush(50);
+        Http::assertSent(fn ($request) => str_contains($request['text'] ?? '', '已不可领取'));
+        Http::assertNotSent(fn ($request) => str_contains(json_encode($request->data(), JSON_UNESCAPED_SLASHES), $invitation['url']));
+    }
+
+    public function testUnpairingBeforeDeferredCreationPreventsIssuance(): void
+    {
+        $this->bot();
+        BotUi::remember(Store::read('bot'), 1, 'month');
+        $this->update(1, '/help');
+        $this->update(2, $this->deliveredButton('再发一个同样的'), true);
+        DB::transaction(function () {
+            $this->update(3, '小林');
+            self::assertSame(0, Invitations::table()->count());
+            Telegram::unpair();
+        });
+        self::assertSame(0, Invitations::table()->count());
+        self::assertSame(0, DB::table('v2_invite_code')->count());
+    }
+
+    public function testOlderCreationDoesNotReplaceANewerDraftScreen(): void
+    {
+        $this->bot();
+        BotUi::remember(Store::read('bot'), 1, 'month');
+        $this->update(1, '/help');
+        $this->update(2, $this->deliveredButton('再发一个同样的'), true);
+        DB::transaction(function () {
+            $this->update(3, '小林');
+            $this->update(4, '/new 下一位');
+        });
+        self::assertSame(1, Invitations::table()->count());
+        self::assertSame('下一位', Store::read('draft:'.$this->activeDraft())['note']);
+        $this->button('📦 朋友套餐');
     }
 
     public function testRepeatUsesCurrentDefaultAndRejectsRemovedPlan(): void
@@ -515,6 +697,70 @@ final class TelegramTest extends InviteTestCase
         $r = $this->route('telegram', ['update_id' => 1,'message' => []], ['X-Telegram-Bot-Api-Secret-Token' => 'private-secret']);
         self::assertSame(200, $r->getStatusCode());
     }
+    public static function rejectedWebhookCases(): iterable
+    {
+        foreach (['missing header', 'empty header', 'wrong length', 'wrong value', 'disconnected', 'missing secret', 'empty secret'] as $case) {
+            yield $case => [$case];
+        }
+    }
+
+    #[DataProvider('rejectedWebhookCases')]
+    public function testRejectedWebhookCannotProcessPrivateCommandOrFlushExistingMessages(string $case): void
+    {
+        $this->bot();
+        Http::fake();
+        Outbox::enqueue('queued', 'sendMessage', ['chat_id' => 12345, 'text' => '等待投递']);
+        $bot = Store::read('bot');
+        $header = match ($case) {
+            'missing header' => null,
+            'empty header', 'missing secret', 'empty secret' => '',
+            'wrong length' => $bot['secret'].'x',
+            'wrong value' => ($bot['secret'][0] === 'a' ? 'b' : 'a').substr($bot['secret'], 1),
+            'disconnected' => $bot['secret'],
+        };
+        if ($case === 'disconnected') {
+            $bot['connected'] = false;
+        } elseif ($case === 'missing secret') {
+            unset($bot['secret']);
+        } elseif ($case === 'empty secret') {
+            $bot['secret'] = '';
+        }
+        Store::put('bot', $bot);
+        $server = ['CONTENT_TYPE' => 'application/json'];
+        if ($header !== null) {
+            $server['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] = $header;
+        }
+        $update = ['update_id' => 901, 'message' => ['from' => ['id' => 12345, 'is_bot' => false],
+            'chat' => ['id' => 12345, 'type' => 'private'], 'text' => '/new']];
+        $request = Illuminate\Http\Request::create(self::WEBHOOK, 'POST', [], [], [], $server, json_encode($update, JSON_THROW_ON_ERROR));
+        $this->app->instance('request', $request);
+        self::assertSame(403, app('router')->dispatch($request)->getStatusCode());
+        self::assertSame(0, DB::table('friend_invite_updates')->count());
+        self::assertSame(0, DB::table('friend_invite_state')->where('key', 'like', 'draft:%')->count());
+        self::assertSame(0, Invitations::table()->count());
+        self::assertTrue(Store::read('bot') === $bot);
+        $queued = DB::table('friend_invite_outbox')->sole();
+        self::assertSame(0, $queued->attempts);
+        self::assertNull($queued->sent_at);
+        self::assertNull($queued->lease);
+        Http::assertNothingSent();
+    }
+
+    public function testBannedAdminCannotUsePreviouslyDeliveredConfirmationButton(): void
+    {
+        $this->bot();
+        $this->update(1, '/new 小林');
+        $this->update(2, $this->deliveredButton('📦 朋友套餐'), true);
+        $this->update(3, $this->deliveredButton('🗓️ 1 个月'), true);
+        $confirm = $this->deliveredButton('✅ 确认生成邀请');
+        $queued = DB::table('friend_invite_outbox')->count();
+        User::where('id', 1)->update(['banned' => true]);
+        $this->update(4, $confirm, true);
+        self::assertSame(3, DB::table('friend_invite_updates')->count());
+        self::assertSame($queued, DB::table('friend_invite_outbox')->count());
+        self::assertSame(0, Invitations::table()->count());
+    }
+
     public function testNotificationIsQueuedAfterSuccessfulClaimAndRetriesWithoutNewGrants(): void
     {
         $this->bot();
@@ -558,7 +804,7 @@ final class TelegramTest extends InviteTestCase
     {
         $this->bot();
         try {
-            Telegram::connect('987654:'.str_repeat('X', 32), 'https://panel.example.test');
+            Telegram::connect('987654:'.str_repeat('X', 32), self::WEBHOOK);
             self::fail();
         } catch (Failure $e) {
             self::assertStringContainsString('先断开', $e->reason);

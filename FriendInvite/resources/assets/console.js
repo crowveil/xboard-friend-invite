@@ -15,6 +15,18 @@
     expired: ['已过期', 'warn'],
     revoked: ['已撤销', ''],
   };
+  const mailStates = {
+    pending: ['邮件待发送', 'info'],
+    sent: ['邮件已提交', 'ok'],
+    failed: ['邮件发送失败，请手动分享', 'bad'],
+    unknown: ['邮件结果待核对', 'warn'],
+    skipped: ['邮件已跳过', ''],
+  };
+  function mailStatus(row) {
+    const state = mailStates[row.mail_status];
+    return state ? K.status(state[1], state[0]) : null;
+  }
+  const needsEmail = (config) => config.access_enabled || config.mail_enabled;
   const assetNames = ['console.html', 'console.css', 'console.js', 'kit.css', 'kit.js'];
   const tableNames = ['state', 'invitations', 'updates', 'outbox', 'events'];
   const upgrade =
@@ -124,7 +136,7 @@
     }
   }
 
-  async function copy(host, value, field) {
+  async function copy(host, value, field, notify = K.toast) {
     if (!authorized() || !host.isConnected) return;
     const generation = epoch;
     const originalDialog = dialog;
@@ -136,7 +148,7 @@
       (!field || field.isConnected);
     try {
       await navigator.clipboard.writeText(value);
-      if (current()) K.toast('已复制', 'ok');
+      if (current()) notify('已复制', 'ok');
       return;
     } catch {
       // Do not restore or reinsert a secret after its page or dialog has closed.
@@ -147,18 +159,22 @@
       field = input('text', value, { readonly: true });
       fallback = modal(host, '一次性注册链接', K.field('请手动选择复制', field));
     }
-    field.focus();
-    field.select();
+    if (field.select) {
+      field.focus();
+      field.select();
+    } else {
+      window.getSelection()?.selectAllChildren(field);
+    }
     try {
       if (document.execCommand?.('copy')) {
         fallback?.dismiss();
-        K.toast('已复制', 'ok');
+        notify('已复制', 'ok');
         return;
       }
     } catch {
       // Clipboard access is optional; keep the visible field selected.
     }
-    K.toast('复制失败，请手动复制选中的文字', 'warn');
+    notify('复制失败，请手动复制选中的文字', 'warn');
   }
 
   function closeDialog() {
@@ -329,7 +345,17 @@
       required: true,
     });
     const note = input('text', '', { name: 'note', maxlength: 120 });
-    const email = input('email', '', { name: 'email', maxlength: 254, autocomplete: 'off' });
+    const required = needsEmail(data.config);
+    const email = input('email', '', {
+      name: 'email',
+      maxlength: required ? 64 : 254,
+      autocomplete: 'off',
+      required,
+    });
+    const emailHelp = [
+      data.config.access_enabled ? '名单同步成功后才会生成邀请。' : '',
+      data.config.mail_enabled ? '邀请链接会自动发送到此邮箱。' : '',
+    ].join('');
     let retry,
       created = false;
     const resume = pendingCreates.size
@@ -345,7 +371,7 @@
       K.field('期限', duration),
       K.field('邀请有效天数', days),
       K.field('备注（可选）', note),
-      K.field('限定邮箱（可选）', email, null, 'full'),
+      K.field(required ? '受邀邮箱（必填）' : '限定邮箱（可选）', email, emailHelp, 'full'),
     );
     const submit = el('button', { type: 'submit', class: 'primary' }, '生成邀请');
     const noPlans = !plans.length || !Object.keys(data.durations).length;
@@ -370,7 +396,7 @@
     });
     function submitInvite(event) {
       event.preventDefault();
-      if (submit.disabled) return;
+      if (submit.disabled || !email.reportValidity()) return;
       void sendInvite({
         plan_id: Number(plan.value),
         duration: duration.value,
@@ -406,6 +432,7 @@
         clear(
           content,
           K.banner('info', '邀请已生成。'),
+          mailStatus(invitation),
           link
             ? K.field('一次性注册链接', link)
             : K.banner('warn', '当前邀请没有可复制的注册链接。'),
@@ -419,6 +446,8 @@
       } catch (error) {
         if (error.status === 422 && pendingCreates.get(signature) === requestId) {
           pendingCreates.delete(signature);
+          // A rejected operation is final. Reuse IDs only for uncertain results or field errors.
+          if (!error.body?.errors) retry = undefined;
         }
         if (handle.alive()) showError(status, error);
       } finally {
@@ -442,7 +471,9 @@
     const create = button('创建邀请', () => openInvite(host, data, plans), 'primary');
     const noPlans = !plans.length || !Object.keys(data.durations).length;
     const blocked = inviteBlocked();
-    create.disabled = !!blocked || (noPlans && !pendingCreates.size);
+    const verifyMissing = needsEmail(data.config) && data.cloudflare?.email_verify === false;
+    create.disabled =
+      !!blocked || ((noPlans || verifyMissing || !data.config.accepting) && !pendingCreates.size);
     head.append(actions(create));
     const select = el(
       'select',
@@ -465,7 +496,14 @@
         cell('套餐', (row) => row.plan_name),
         cell('期限', (row) => row.duration_label),
         cell('备注', (row) => el('span', { class: 'friend-cell-text' }, row.note || '—')),
-        cell('状态', (row) => K.status(states[row.state]?.[1], states[row.state]?.[0] || '未知')),
+        cell('状态', (row) =>
+          el(
+            'div',
+            { class: 'friend-invite-status' },
+            K.status(states[row.state]?.[1], states[row.state]?.[0] || '未知'),
+            mailStatus(row),
+          ),
+        ),
         cell('邮箱', (row) =>
           el(
             'div',
@@ -474,6 +512,13 @@
             row.email && row.used_email ? '\n' : null,
             row.used_email ? `领取：${row.used_email}` : null,
             row.email || row.used_email ? null : '—',
+            data.config.access_enabled && row.state === 'pending' && !row.email
+              ? el(
+                  'p',
+                  { class: 'subtle' },
+                  '旧邀请未绑定邮箱，无法自动放行。请按需撤销并重新邀请。',
+                )
+              : null,
           ),
         ),
         cell('创建时间', (row) => K.fmt.datetime(row.created_at)),
@@ -512,10 +557,11 @@
         ),
       ),
       blocked ? K.banner('warn', blocked) : null,
+      verifyMissing ? K.banner('warn', '先在 XBoard 开启邮箱验证，再创建绑定邮箱的邀请。') : null,
       noPlans
         ? K.banner('warn', '请先在设置中选择至少一个可赠送的套餐。')
         : !data.config.accepting
-          ? K.banner('warn', '好友注册已暂停，启用后方可领取邀请。')
+          ? K.banner('warn', '好友注册已暂停，重新开放后可创建并领取邀请。')
           : null,
       card(
         '邀请记录',
@@ -532,6 +578,398 @@
     );
   }
 
+  function deliverySettings(host, data, current, markDirty) {
+    const { config, cloudflare } = data;
+    const mail = K.toggle('自动发送邀请邮件', current.mail_enabled, { name: 'mail_enabled' });
+    const access = K.toggle('启用 Cloudflare Access 联动', current.access_enabled, {
+      name: 'access_enabled',
+    });
+    const help = (text) => el('p', { class: 'subtle friend-details' }, text);
+    const account = input('text', current.account_id, {
+      name: 'account_id',
+      autocomplete: 'off',
+      placeholder: '32 位 Cloudflare 账户 ID',
+      required: true,
+      maxlength: 32,
+      pattern: '[A-Fa-f0-9]{32}',
+      title: '32 位十六进制账户 ID',
+    });
+    // The token exists only in this live field and the request being sent, never in the draft.
+    const token = input('password', '', {
+      name: 'api_token',
+      autocomplete: 'new-password',
+      maxlength: 512,
+      pattern: '\\S+',
+      title: '请输入不含空格的专用令牌',
+    });
+    const minutes = input('number', current.sync_minutes, {
+      name: 'sync_minutes',
+      required: true,
+      min: 1,
+      max: 1440,
+    });
+    const list = el('select', { name: 'list_id', required: true });
+    const info = notice();
+    const feedback = notice();
+    const summary = notice();
+    const canReuseToken = () =>
+      cloudflare.has_token && account.value.trim().toLowerCase() === config.account_id;
+    const credentials = () => ({
+      account_id: account.value.trim().toLowerCase(),
+      ...(token.value.trim() ? { api_token: token.value.trim() } : {}),
+    });
+    const credentialsReady = () => account.reportValidity() && token.reportValidity();
+    const alive = () => host.isConnected && authorized() && draft === current;
+
+    function showLists(items) {
+      clear(
+        list,
+        option('', '请选择名单'),
+        items.map((row) => option(row.id, row.name)),
+      );
+      list.value = current.list_id;
+      if (!list.value) list.value = '';
+    }
+    showLists(current.list_id ? [{ id: current.list_id, name: current.list_name }] : []);
+    function selectList() {
+      current.list_id = list.value;
+      current.list_name = list.value ? list.selectedOptions[0].textContent : '';
+      markDirty();
+    }
+    list.addEventListener('change', () => {
+      clear(feedback);
+      selectList();
+    });
+    const refreshSecret = () => {
+      token.required = !canReuseToken() || !!current.reenter;
+      token.placeholder = token.required ? '请输入专用令牌' : '已保存，留空沿用';
+    };
+    account.addEventListener('input', () => {
+      current.account_id = account.value;
+      current.list_id = current.list_name = token.value = '';
+      current.reenter = false;
+      showLists([]);
+      clear(feedback);
+      markDirty();
+    });
+    token.addEventListener('input', () => {
+      current.reenter = !!token.value;
+      clear(feedback);
+      markDirty();
+    });
+    minutes.addEventListener('input', () => {
+      current.sync_minutes = minutes.value;
+      markDirty();
+    });
+    function showSummary(state) {
+      clear(
+        summary,
+        el(
+          'div',
+          { class: 'friend-sync' },
+          K.status(
+            state.error ? 'bad' : state.last_sync ? 'ok' : 'info',
+            state.error ? '同步失败' : state.last_sync ? '已同步' : '等待首次同步',
+          ),
+          state.last_sync
+            ? help(
+                `上次成功 ${K.fmt.datetime(state.last_sync)} · 共 ${state.count} 个邮箱 · 新增 ${state.added} · 移除 ${state.removed}`,
+              )
+            : null,
+        ),
+        state.error
+          ? K.banner(
+              'bad',
+              (state.last_attempt ? K.fmt.datetime(state.last_attempt) + ' · ' : '') + state.error,
+            )
+          : null,
+      );
+    }
+    showSummary(cloudflare);
+    const test = button('测试连接', () =>
+      operate(async () => {
+        if (!credentialsReady()) return;
+        const { lists } = await api('cloudflare/lists', credentials());
+        if (!alive()) return;
+        showLists(lists);
+        if (current.list_id && !list.value) selectList();
+        clear(feedback, K.status('ok', `连接成功 · ${lists.length} 份邮箱名单`));
+      }),
+    );
+    const createList = button('新建名单', () => {
+      if (!credentialsReady()) return;
+      const name = input('text', '', {
+        name: 'name',
+        required: true,
+        maxlength: 100,
+        autocomplete: 'off',
+        pattern: '.*\\S.*',
+      });
+      const status = notice();
+      const submit = el('button', { type: 'submit', class: 'primary' }, '确认新建');
+      const handle = modal(
+        host,
+        '新建邮箱名单',
+        el(
+          'form',
+          {
+            onsubmit: async (event) => {
+              event.preventDefault();
+              if (!handle.alive() || submit.disabled || !name.reportValidity()) return;
+              name.disabled = submit.disabled = true;
+              clear(status, '正在创建…');
+              try {
+                const result = await api('cloudflare/create', {
+                  ...credentials(),
+                  name: name.value.trim(),
+                });
+                if (!handle.alive()) return;
+                const row = result.list;
+                list.append(option(row.id, row.name));
+                list.value = row.id;
+                selectList();
+                handle.dismiss();
+                clear(feedback, K.status('ok', '名单已创建，保存设置后开始同步。'));
+              } catch (error) {
+                if (handle.alive()) {
+                  showError(status, error);
+                  status.append(help('若结果不确定，请关闭窗口并测试连接，确认名单是否已创建。'));
+                }
+              } finally {
+                name.disabled = submit.disabled = false;
+              }
+            },
+          },
+          K.field(
+            '名单名称',
+            name,
+            '立即在 Cloudflare 创建一份空名单。退出而不保存设置也会保留它。',
+          ),
+          status,
+          el(
+            'div',
+            { class: 'dialog-actions' },
+            button('取消', () => handle.dismiss()),
+            submit,
+          ),
+        ),
+      );
+      name.focus();
+    });
+    const preview = button('预览同步', () => operate(() => review(false)));
+    const sync = button('立即同步', () =>
+      operate(async () => {
+        if (current.dirty) return;
+        summary.hidden = true;
+        const result = await api('cloudflare/sync', {});
+        if (!alive()) return;
+        showSummary(result.cloudflare);
+        summary.hidden = false;
+        clear(feedback);
+      }),
+    );
+    sync.hidden = !config.access_enabled;
+
+    async function review(confirm) {
+      if (!confirm && (!credentialsReady() || !list.reportValidity())) return false;
+      const diff = await api('cloudflare/preview', {
+        ...credentials(),
+        list_id: list.value,
+        accepting: current.accepting,
+        plan_ids: current.plan_ids,
+      });
+      if (!alive()) return false;
+      if (
+        !['count', 'kept', 'added', 'removed'].every(
+          (key) => Number.isSafeInteger(diff?.[key]) && diff[key] >= 0,
+        )
+      )
+        throw new K.ApiError(422, '', { error: '未能获取完整的同步预览，请重试。' });
+      return new Promise((resolve) => {
+        const choices = el('div', { class: 'dialog-actions' });
+        const handle = modal(
+          host,
+          '同步预览',
+          el(
+            'div',
+            { class: 'stack' },
+            el('p', { class: 'friend-details' }, '专用名单 · ', current.list_name),
+            el(
+              'div',
+              { class: 'stats friend-invite-stats' },
+              K.stat('保留', diff.kept),
+              K.stat('新增', diff.added, null, 'ok'),
+              K.stat('移除', diff.removed, null, diff.removed ? 'warn' : ''),
+              K.stat('同步后', diff.count, null, 'lead'),
+            ),
+            K.banner(
+              diff.removed ? 'warn' : 'info',
+              '同步会移除这份名单中不符合条件的邮箱。请把其他访问权限放在单独的名单或策略里。',
+            ),
+            config.access_enabled &&
+              (list.value !== config.list_id || account.value.toLowerCase() !== config.account_id)
+              ? help('切换后，原名单将保留并停止同步。如有需要，请在 Cloudflare 更新 Access 策略。')
+              : null,
+            choices,
+          ),
+          () => resolve(false),
+        );
+        const cancel = button(confirm ? '取消' : '关闭预览', () => handle.dismiss());
+        choices.append(cancel);
+        if (confirm)
+          choices.append(
+            button(
+              '确认保存并同步',
+              () => {
+                resolve(true);
+                handle.dismiss();
+              },
+              'primary',
+            ),
+          );
+        cancel.focus();
+      });
+    }
+
+    const options = el(
+      'fieldset',
+      { class: 'friend-form-fields stack' },
+      el(
+        'div',
+        { class: 'form' },
+        K.field('Account ID', account),
+        K.field('API Token', token, '只对目标账户授权，允许读写 Zero Trust 名单。令牌加密保存。'),
+        K.field('专用邮箱名单', list, '先测试连接以读取现有名单，也可以新建。'),
+        K.field('同步间隔（分钟）', minutes, '1 至 1440 分钟。创建邀请时会立即同步。'),
+      ),
+      actions(test, createList, preview, sync),
+      feedback,
+      summary,
+      help(
+        '请在 Cloudflare 将专用名单关联到面板的 Access 策略，额外邮箱请单独管理。同步不会主动撤销已有会话。',
+      ),
+    );
+
+    function setBusy(form, busy) {
+      for (const control of form.querySelectorAll(':scope > fieldset, :scope > .actions button'))
+        control.disabled = busy;
+    }
+    async function operate(fn) {
+      if (!alive() || current.saving || options.matches(':disabled')) return;
+      const form = options.closest('form');
+      const busy = el('span', { class: 'subtle' }, '正在连接 Cloudflare…');
+      clear(feedback, busy);
+      try {
+        const result = fn();
+        setBusy(form, true);
+        await result;
+      } catch (error) {
+        showError(feedback, error);
+      } finally {
+        setBusy(form, false);
+        busy.remove();
+        sync.disabled = current.dirty;
+      }
+    }
+
+    function update() {
+      options.hidden = options.disabled = !current.access_enabled;
+      sync.disabled = current.dirty;
+      sync.title = current.dirty ? '请先保存设置，或使用预览同步。' : '';
+      summary.hidden = !config.access_enabled || list.value !== config.list_id;
+      refreshSecret();
+      clear(
+        info,
+        needsEmail(current) && !cloudflare.email_verify
+          ? K.banner('warn', '请先在 XBoard 开启邮箱验证，再使用名单同步或自动发信。')
+          : null,
+        !current.access_enabled && config.access_enabled
+          ? K.banner(
+              'warn',
+              '保存后停止同步，Cloudflare 名单和访问策略将保留。请自行维护邮箱权限。',
+            )
+          : null,
+        current.access_enabled && !current.accepting
+          ? K.banner(
+              'warn',
+              '暂停注册后，下次同步只保留未封禁账号。恢复注册后再加入有效的待领取邀请。',
+            )
+          : null,
+      );
+    }
+    function remember() {
+      current.mail_enabled = mail.querySelector('input').checked;
+      current.access_enabled = access.querySelector('input').checked;
+      if (!current.access_enabled) {
+        token.value = '';
+        current.reenter = false;
+      }
+    }
+    return {
+      card: card(
+        '邀请邮件与访问权限',
+        el(
+          'div',
+          { class: 'grid-2' },
+          el(
+            'div',
+            {},
+            mail,
+            help('通过 XBoard 发送新邀请，历史邀请不补发。发送失败时可手动分享链接。'),
+          ),
+          el(
+            'div',
+            {},
+            access,
+            help(
+              '同步所有未封禁账号及有效的待领取邀请，不受订阅状态影响。同步失败时不生成邀请码。',
+            ),
+          ),
+        ),
+        help('开启任一功能后，新邀请必须绑定邮箱。'),
+        info,
+        options,
+      ),
+      toggles: [mail, access],
+      update,
+      remember,
+      forgetToken: () => {
+        token.value = '';
+      },
+      async payload() {
+        const enabling =
+          (current.access_enabled && !config.access_enabled) ||
+          (current.mail_enabled && !config.mail_enabled);
+        if ((current.accepting || enabling) && needsEmail(current) && !cloudflare.email_verify)
+          throw new K.ApiError(422, '', { error: '请先在 XBoard 开启邮箱验证。' });
+        const values = {
+          mail_enabled: current.mail_enabled,
+          access_enabled: current.access_enabled,
+          sync_minutes: Number(
+            current.access_enabled ? current.sync_minutes : (config.sync_minutes ?? 5),
+          ),
+        };
+        if (!current.access_enabled) return values;
+        if (
+          !config.access_enabled ||
+          list.value !== config.list_id ||
+          !canReuseToken() ||
+          !!token.value.trim()
+        ) {
+          // Keep both preview paths in the same feedback area so either can retry.
+          clear(feedback);
+          try {
+            if (!(await review(true))) return null;
+          } catch (error) {
+            if (alive()) showError(feedback, error);
+            return null;
+          }
+        }
+        return { ...values, ...credentials(), list_id: list.value };
+      },
+    };
+  }
+
   async function settings(host, body) {
     const data = await api('state');
     if (!host.isConnected) return;
@@ -543,6 +981,12 @@
           plan_ids: [...config.plan_ids],
           invite_days: config.invite_days,
           register_url: config.register_url,
+          mail_enabled: config.mail_enabled ?? false,
+          access_enabled: config.access_enabled ?? false,
+          sync_minutes: config.sync_minutes ?? 5,
+          account_id: config.account_id ?? '',
+          list_id: config.list_id ?? '',
+          list_name: config.list_name ?? '',
           revision: data.revision,
           dirty: false,
         });
@@ -593,14 +1037,20 @@
     const markDirty = () => {
       current.dirty = true;
       dirty.hidden = false;
+      delivery?.update();
     };
+    const delivery = data.cloudflare ? deliverySettings(host, data, current, markDirty) : null;
+    delivery?.update();
     const remember = () => {
       current.accepting = accepting.querySelector('input').checked;
       current.invite_days = days.value;
       current.register_url = register.value;
+      delivery?.remember();
       markDirty();
     };
-    [accepting, days, register].forEach((field) => field.addEventListener('input', remember));
+    [accepting, days, register, ...(delivery?.toggles || [])].forEach((field) =>
+      field.addEventListener('input', remember),
+    );
     const submit = el('button', { type: 'submit', class: 'primary' }, '保存设置');
     const reload = button('重载设置', () => {
       if (!current.dirty) {
@@ -612,6 +1062,7 @@
         '重载设置',
         '重载会丢弃当前未保存的设置。',
         () => {
+          delivery?.forgetToken();
           draft = undefined;
         },
         { label: '丢弃草稿并重载' },
@@ -630,6 +1081,7 @@
           K.field('注册链接模板', register, '仅支持 HTTP(S)，并且须包含恰好一个 {code}。', 'full'),
         ),
       ),
+      delivery?.card,
       card('套餐白名单', plans),
     );
     function saving(value) {
@@ -642,7 +1094,8 @@
     }
     async function save(event) {
       event.preventDefault();
-      if (current.saving || !authorized()) return;
+      if (current.saving || fields.disabled || !authorized() || !event.target.reportValidity())
+        return;
       remember();
       const { accepting, invite_days, register_url, revision } = current;
       const plan_ids = [...plans.querySelectorAll('[name="plan_ids"]:checked')].map(({ value }) =>
@@ -652,14 +1105,24 @@
       current.error = '';
       clear(status);
       try {
-        await api('settings', {
+        const options = delivery ? await delivery.payload() : {};
+        if (!options || !host.isConnected || !authorized() || draft !== current) {
+          saving(false);
+          if (!host.isConnected && draft === current && location.hash === '#settings')
+            await router.refresh();
+          return;
+        }
+        const saved = await api('settings', {
           accepting,
           invite_days: Number(invite_days),
           register_url,
           plan_ids,
           revision,
+          ...options,
         });
+        if (!saved?.ok) throw new K.ApiError(0, 'NETWORK_ERROR');
         if (draft !== current) return;
+        delivery?.forgetToken();
         draft = undefined;
         if (host.isConnected) K.toast('设置已保存', 'ok');
         if (['#settings', '#invites', ''].includes(location.hash)) await router.refresh();
@@ -682,6 +1145,22 @@
           null,
           config.accepting ? 'ok' : 'warn',
         ),
+        delivery
+          ? K.stat(
+              '邀请邮件',
+              config.mail_enabled ? '自动发送' : '关闭',
+              null,
+              config.mail_enabled ? 'ok' : '',
+            )
+          : null,
+        delivery
+          ? K.stat(
+              'Access 联动',
+              config.access_enabled ? '开启' : '关闭',
+              config.access_enabled ? config.list_name : null,
+              config.access_enabled ? 'ok' : '',
+            )
+          : null,
       ),
       data.readiness.length
         ? K.banner(
@@ -704,32 +1183,215 @@
     );
   }
 
-  function connectBot(host) {
-    const token = input('password', '', {
-      name: 'token',
-      maxlength: 240,
-      required: true,
-      autocomplete: 'new-password',
-    });
+  // Use the server's exact preview. Never infer the callback from this browser's host.
+  function callbackUrl(value) {
+    const url = validUrl(value);
+    if (!url || url !== value) return '';
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      !parsed.search &&
+      !parsed.hash &&
+      parsed.pathname.endsWith('/api/v1/friend-invite/telegram')
+      ? url
+      : '';
+  }
+
+  function webhookGuide(host, url) {
+    const { hostname, pathname } = new URL(url);
+    const rule = `(http.host eq "${hostname}"
+ and http.request.uri.path eq "${pathname}"
+ and (not ssl
+      or http.request.method ne "POST"
+      or http.request.uri.query ne ""
+      or not ip.src in {149.154.160.0/20 91.108.4.0/22}))`;
+    const ruleBox = el('pre', { class: 'mono', 'aria-label': 'WAF 阻止规则' }, rule);
+    const pathBox = el('code', { 'aria-label': 'Access 公开路径' }, pathname);
+    const copyButton = (label, field) =>
+      button(label, () => copy(host, field.textContent, field), 'small');
+    const guide = el(
+      'section',
+      { id: 'friend-webhook-guide', class: 'friend-webhook-guide', hidden: true },
+      el(
+        'div',
+        { class: 'heading' },
+        el('strong', {}, '1. WAF · 自定义规则'),
+        copyButton('复制 WAF 规则', ruleBox),
+      ),
+      el(
+        'p',
+        {},
+        '开启 Cloudflare 代理，粘贴规则并选「阻止」。仅允许 Telegram 来源向该路径发送无查询参数的 HTTPS POST。',
+      ),
+      ruleBox,
+      el(
+        'p',
+        { class: 'subtle' },
+        '示例网段可能变化，请按 ',
+        el(
+          'a',
+          {
+            href: 'https://core.telegram.org/bots/webhooks',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+          },
+          'Telegram 官方最新资料',
+        ),
+        ' 定期核对并更新 WAF。',
+      ),
+      el(
+        'div',
+        { class: 'heading' },
+        el('strong', {}, '2. Access · 公开路径覆盖'),
+        copyButton('复制路径', pathBox),
+      ),
+      el(
+        'p',
+        {},
+        '在主站应用的「目标」中，仅为 ',
+        el('code', {}, hostname),
+        ' 公开以下精确路径。不要加通配符或末尾斜杠。',
+      ),
+      pathBox,
+      el(
+        'p',
+        { class: 'subtle' },
+        '回调需免登录、免人机验证。其他路径继续受保护。同步后用已绑定账号私聊发送 ',
+        el('code', {}, '/help'),
+        ' 验证。',
+      ),
+      button(
+        '收起帮助',
+        () => {
+          toggle.click();
+          toggle.focus();
+        },
+        'small quiet',
+      ),
+    );
+    const toggle = el(
+      'button',
+      {
+        type: 'button',
+        class: 'friend-webhook-question',
+        'aria-label': '主站回调设置帮助',
+        'aria-controls': guide.id,
+        'aria-expanded': 'false',
+        title: '查看 Cloudflare Access 与 WAF 示例',
+        onclick: () => {
+          guide.hidden = !guide.hidden;
+          toggle.setAttribute('aria-expanded', String(!guide.hidden));
+        },
+      },
+      '?',
+    );
+    return { toggle, guide };
+  }
+
+  function webhookCard(host, bot, url) {
+    const current = bot.connected && callbackUrl(bot.webhook_url);
+    const same = !!url && current === url;
+    const state = bot.pending
+      ? K.status('warn', '等待确认')
+      : !url
+        ? K.status('warn', '请检查站点地址')
+        : !bot.connected
+          ? K.status('', '未连接')
+          : same
+            ? K.status('ok', '已同步')
+            : K.status('warn', '待同步');
+    const target = el('code', { class: 'friend-details' }, url);
+    const { toggle, guide } = url ? webhookGuide(host, url) : {};
+    const sync =
+      bot.connected && !bot.pending && bot.webhook_revision
+        ? button('切换到主站回调地址', () => botDialog(host, bot, url), 'primary')
+        : null;
+    if (sync) sync.disabled = same || !url;
+    return el(
+      'section',
+      { class: 'card stack friend-webhook' },
+      el('div', { class: 'heading' }, el('h2', {}, '主站回调', toggle), state),
+      url
+        ? el(
+            'div',
+            { class: 'friend-webhook-target' },
+            el('div', { class: 'field' }, el('strong', {}, '配置目标'), target),
+            button('复制回调 URL', () => copy(host, url, target), 'small'),
+          )
+        : K.banner(
+            'warn',
+            'XBoard 的站点 URL 未设置或无效。请填写有效的公网 HTTPS 地址，可使用子域名和部署路径，然后刷新状态。',
+          ),
+      bot.connected &&
+        el(
+          'p',
+          { class: 'subtle friend-details' },
+          'Telegram 地址（本地记录）',
+          el('br'),
+          same ? '与配置目标一致' : current || '暂无可用记录',
+        ),
+      guide,
+      url &&
+        !bot.pending &&
+        el(
+          'div',
+          { class: 'heading' },
+          el(
+            'span',
+            { class: 'subtle' },
+            '地址取自 XBoard 站点 URL。',
+            bot.connected && !same ? '确认后，Telegram 才会改用上方地址。' : '',
+            'Cloudflare 配置示例见问号。',
+          ),
+          sync,
+        ),
+      !url && sync && actions(sync),
+    );
+  }
+
+  function botDialog(host, bot, url) {
+    if (!url) return;
+    const edit = bot.connected;
+    const token =
+      !edit &&
+      input('password', '', {
+        name: 'token',
+        maxlength: 240,
+        required: true,
+        autocomplete: 'new-password',
+      });
     const status = notice();
-    const submit = el('button', { type: 'submit', class: 'primary' }, '连接机器人');
+    const title = edit ? '切换到主站回调地址' : '连接机器人';
+    const submit = el('button', { type: 'submit', class: 'primary' }, edit ? '确认切换' : title);
     const handle = modal(
       host,
-      '连接机器人',
+      title,
       el(
         'form',
         {
           onsubmit: async (event) => {
             event.preventDefault();
             if (submit.disabled || !handle.alive()) return;
-            if (!token.value.trim()) {
+            if (token && !token.value.trim()) {
               clear(status, K.banner('warn', '请输入独立机器人的 Token。'));
               return;
             }
-            submit.disabled = token.disabled = true;
+            submit.disabled = true;
+            if (token) token.disabled = true;
             clear(status);
             try {
-              await api('telegram/connect', { token: token.value.trim() });
+              if (edit)
+                await api('telegram/webhook', {
+                  expected_url: url,
+                  revision: bot.webhook_revision,
+                  confirm: true,
+                });
+              else
+                await api('telegram/connect', {
+                  token: token.value.trim(),
+                  expected_url: url,
+                });
               if (handle.alive()) {
                 handle.dismiss();
                 await router.refresh();
@@ -740,12 +1402,29 @@
                 status.append(button('检查连接状态', () => router.refresh(), 'small'));
               }
             } finally {
-              token.value = '';
-              submit.disabled = token.disabled = false;
+              if (token) {
+                token.value = '';
+                token.disabled = false;
+              }
+              submit.disabled = false;
             }
           },
         },
-        K.field('机器人 Token', token, '请使用专用机器人，不要复用 XBoard 的机器人。'),
+        token && K.field('机器人 Token', token, '请使用专用机器人，不要复用 XBoard 的机器人。'),
+        edit &&
+          el(
+            'p',
+            { class: 'subtle friend-details' },
+            '当前登记地址',
+            el('br'),
+            callbackUrl(bot.webhook_url) || '暂无记录',
+          ),
+        el('p', { class: 'friend-details' }, '配置目标', el('br'), el('code', {}, url)),
+        edit &&
+          K.banner(
+            'info',
+            '确认后将更新 Telegram 回调，保留原有管理员绑定。请先确认该路径允许 Telegram 访问。',
+          ),
         status,
         el(
           'div',
@@ -755,6 +1434,8 @@
         ),
       ),
     );
+    if (token) token.focus();
+    else submit.form.querySelector('button[type=button]')?.focus();
   }
 
   async function pairBot(host) {
@@ -791,6 +1472,73 @@
           confirmAction(host, label, detail, () => api(`telegram/${route}`, payload), { danger }),
         danger ? 'danger' : 'primary',
       );
+    const url = callbackUrl(bot.default_webhook_url);
+    const restoring = bot.pending === 'webhook_restore';
+    const moving = bot.pending === 'webhook' || restoring;
+    function controls() {
+      if (moving) {
+        const original = callbackUrl(bot.webhook_url);
+        const next = callbackUrl(bot.pending_webhook_url);
+        return actions(
+          botAction(
+            restoring ? '重试恢复' : '重试修改',
+            el(
+              'span',
+              { class: 'friend-details' },
+              '保留管理员绑定，再次将回调地址设为 ',
+              restoring ? original : next,
+            ),
+            'recover',
+            { revision: bot.webhook_revision },
+            false,
+          ),
+          !restoring &&
+            botAction(
+              '恢复原地址',
+              el(
+                'span',
+                { class: 'friend-details' },
+                '取消本次修改，保留管理员绑定，将回调地址恢复为 ',
+                original,
+              ),
+              'webhook/restore',
+              { confirm: true, revision: bot.webhook_revision },
+              false,
+            ),
+        );
+      }
+      if (bot.pending)
+        return actions(
+          botAction(
+            '恢复连接操作',
+            '按本地记录重试上一次未完成的 Telegram 操作。',
+            'recover',
+            {},
+            false,
+          ),
+          botAction(
+            '清除本地连接',
+            '将清除插件保存的连接和管理员绑定，不会修改 Telegram 的远端 Webhook。',
+            'forget',
+            { confirm: true },
+          ),
+        );
+      if (!bot.connected) {
+        const connect = button('连接机器人', () => botDialog(host, bot, url), 'primary');
+        connect.disabled = !url;
+        return actions(connect);
+      }
+      return actions(
+        bot.owner_id
+          ? botAction('解除绑定', '当前管理员不再能通过此机器人管理邀请，可重新绑定。', 'unpair')
+          : button('绑定管理员', () => pairBot(host), 'primary'),
+        botAction(
+          '断开机器人',
+          '将移除插件的 Telegram Webhook 和当前绑定，机器人不再处理邀请。',
+          'disconnect',
+        ),
+      );
+    }
     clear(
       body,
       el(
@@ -798,9 +1546,9 @@
         { class: 'stats' },
         K.stat(
           '机器人连接',
-          bot.connected ? '已连接' : '未连接',
+          moving ? '等待确认' : bot.connected ? '已连接' : '未连接',
           bot.username ? `@${bot.username}` : null,
-          bot.connected ? 'ok' : 'warn',
+          bot.connected && !moving ? 'ok' : 'warn',
         ),
         K.stat(
           '管理员绑定',
@@ -809,55 +1557,28 @@
           bot.owner_id ? 'ok' : 'warn',
         ),
       ),
-      bot.pending
+      moving
         ? K.banner(
             'warn',
-            `有待恢复的${bot.pending === 'connect' ? '连接' : '断开'}操作。请优先恢复，确认不能恢复后再清除本地连接。`,
+            restoring
+              ? '原地址尚未恢复，机器人暂停处理消息，请重试恢复。'
+              : '主站回调同步尚未确认，机器人暂停处理消息，请重试或恢复原地址。',
+            !restoring &&
+              el(
+                'p',
+                { class: 'friend-details' },
+                '待确认地址 ',
+                callbackUrl(bot.pending_webhook_url),
+              ),
           )
-        : null,
-      card(
-        '机器人操作',
-        bot.webhook_url
-          ? el(
-              'p',
-              { class: 'subtle friend-details' },
-              'Webhook：',
-              validUrl(bot.webhook_url) || '—',
+        : bot.pending
+          ? K.banner(
+              'warn',
+              `有待恢复的${bot.pending === 'connect' ? '连接' : '断开'}操作。请优先恢复，确认不能恢复后再清除本地连接。`,
             )
           : null,
-        bot.pending
-          ? actions(
-              botAction(
-                '恢复连接操作',
-                '按本地记录重试上一次未完成的 Telegram 操作。',
-                'recover',
-                {},
-                false,
-              ),
-              botAction(
-                '清除本地连接',
-                '将清除插件保存的连接和管理员绑定，不会修改 Telegram 的远端 Webhook。',
-                'forget',
-                { confirm: true },
-              ),
-            )
-          : bot.connected
-            ? actions(
-                bot.owner_id
-                  ? botAction(
-                      '解除绑定',
-                      '当前管理员不再能通过此机器人管理邀请，可重新绑定。',
-                      'unpair',
-                    )
-                  : button('绑定管理员', () => pairBot(host), 'primary'),
-                botAction(
-                  '断开机器人',
-                  '将移除插件的 Telegram Webhook 和当前绑定，机器人不再处理邀请。',
-                  'disconnect',
-                ),
-              )
-            : actions(button('连接机器人', () => connectBot(host), 'primary')),
-      ),
+      webhookCard(host, bot, url),
+      card('机器人操作', controls()),
     );
   }
 
@@ -1033,14 +1754,23 @@
     };
   }
 
+  // Clear unsaved credentials before the router detaches the settings page.
+  window.addEventListener('hashchange', () => {
+    const token = page.querySelector('[name=api_token]');
+    if (token) token.value = '';
+  });
   const router = K.router({
     nav,
     main: page,
     fallback: 'invites',
     pages: Object.assign(Object.create(null), {
       invites: view('邀请', '按套餐和期限创建一次性注册链接，查看领取进度。', invites),
-      settings: view('设置', '配置允许赠送的套餐、注册入口和默认邀请有效期。', settings),
-      telegram: view('Telegram', '连接专用机器人、绑定管理员并恢复未完成的连接操作。', telegram),
+      settings: view(
+        '设置',
+        '管理注册入口、赠送套餐、邀请邮件与 Cloudflare Access 名单。',
+        settings,
+      ),
+      telegram: view('Telegram', '管理机器人绑定和主站回调。', telegram),
       debug: view('诊断', '检查部署、处理失败通知并导出脱敏报告。', diagnostics),
     }),
   });

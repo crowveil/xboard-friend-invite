@@ -42,7 +42,7 @@ final class AdminTest extends InviteTestCase
             foreach (['session', 'session?probe=1', 'state', 'export', 'preflight'] as $path) {
                 self::assertSame(403, $this->route('admin/'.$path)->getStatusCode(), $path);
             }
-            foreach (['settings', 'create', 'revoke', 'debug', 'telegram/connect', 'telegram/pair', 'telegram/unpair', 'telegram/disconnect', 'telegram/recover', 'telegram/forget', 'messages'] as $path) {
+            foreach (['settings', 'create', 'revoke', 'debug', 'telegram/connect', 'telegram/webhook', 'telegram/webhook/restore', 'telegram/pair', 'telegram/unpair', 'telegram/disconnect', 'telegram/recover', 'telegram/forget', 'messages'] as $path) {
                 self::assertSame(403, $this->route('admin/'.$path, [])->getStatusCode(), $path);
             }
         }

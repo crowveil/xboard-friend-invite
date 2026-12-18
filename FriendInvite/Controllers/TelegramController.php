@@ -17,6 +17,10 @@ final class TelegramController
         if (empty($s['secret']) || empty($s['connected']) || !hash_equals($s['secret'], $secret)) {
             return response()->json(['ok' => false], 403);
         }
+        if (!empty($s['pending'])) {
+            // Defer delivery until the secret and the remote URL have been confirmed.
+            return response()->json(['ok' => false], 503);
+        }
         if (strlen($request->getContent()) > 65536) {
             return response()->json(['ok' => false], 413);
         }

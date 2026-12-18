@@ -23,6 +23,10 @@ namespace App\Models {
         {
             return $q->whereRaw('lower(email) = ?', [strtolower($email)]);
         }
+        public static function normalizeEmail(string $email): string
+        {
+            return strtolower(trim($email));
+        }
     }
     class ServerGroup extends \Illuminate\Database\Eloquent\Model
     {
@@ -44,6 +48,18 @@ namespace App\Services { class CaptchaService
     }
 } }
 
+namespace App\Services {
+    class MailService
+    {
+        public static function sendEmail(array $params): array
+        {
+            return app()->bound('test.invitation-mail')
+                ? app('test.invitation-mail')($params)
+                : ['error' => null];
+        }
+    }
+}
+
 namespace App\Jobs {
     class NodeUserSyncJob
     {
@@ -52,5 +68,12 @@ namespace App\Jobs {
         {
             self::$dispatched[] = $args;
         }
+    }
+}
+
+namespace App\Utils {
+    class Dict
+    {
+        public const EMAIL_WHITELIST_SUFFIX_DEFAULT = ['example.test'];
     }
 }

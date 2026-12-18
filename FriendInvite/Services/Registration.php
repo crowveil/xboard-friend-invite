@@ -5,6 +5,7 @@ namespace Plugin\FriendInvite\Services;
 use App\Models\InviteCode;
 use App\Models\Plan;
 use App\Models\ServerGroup;
+use App\Models\User;
 use App\Services\Auth\RegisterService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -39,7 +40,7 @@ final class Registration extends RegisterService
                     throw new Failure('邀请已失效');
                 }
                 $detail = Store::unpack($invite->details);
-                if ($detail['email'] !== '' && (!admin_setting('email_verify', false) || strcasecmp($detail['email'], (string) $request->input('email')) !== 0)) {
+                if ($detail['email'] !== '' && (!admin_setting('email_verify', false) || User::normalizeEmail($detail['email']) !== User::normalizeEmail((string) $request->input('email')))) {
                     throw new Failure('请使用受邀邮箱，并完成邮箱验证');
                 }
                 $plan = Plan::where('id', $invite->plan_id)->lockForUpdate()->first();

@@ -67,7 +67,7 @@ final class RecoveryTest extends InviteTestCase
             $secrets[] = $request['secret_token'];
             return ++$attempts === 1 ? Http::response(['ok' => false], 500) : Http::response(['ok' => true, 'result' => true]);
         });
-        $r = $this->route('admin/telegram/connect', ['token' => '123456:'.str_repeat('X', 32)]);
+        $r = $this->route('admin/telegram/connect', ['token' => '123456:'.str_repeat('X', 32), 'expected_url' => Telegram::defaultWebhook()]);
         self::assertSame(422, $r->getStatusCode());
         self::assertSame('connect', Store::read('bot')['pending']);
         self::assertFalse(Telegram::summary()['connected']);

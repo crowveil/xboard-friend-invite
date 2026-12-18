@@ -22,6 +22,12 @@ const { chromium } = require('playwright');
     const seen = [];
     let creates = 0;
     let firstRequest;
+    let access = false;
+    const originalList = {
+      id: '00000000-0000-4000-8000-000000000001',
+      name: 'LongList'.repeat(12),
+    };
+    const selectedList = { id: '00000000-0000-4000-8000-000000000002', name: '面板访问' };
     p.on('pageerror', (e) => errors.push(e.message));
     await ctx.addInitScript(() =>
       localStorage.setItem('XBOARD_ACCESS_TOKEN', JSON.stringify({ value: 'synthetic-admin' })),
@@ -45,7 +51,7 @@ const { chromium } = require('playwright');
         seen.push(name);
         let data = { ok: true };
         if (name === 'session')
-          data = { version: '0.2.0', capabilities: { kit_console: true }, summary: {} };
+          data = { version: '0.3.0', capabilities: { kit_console: true }, summary: {} };
         if (name === 'state')
           data = {
             revision: 'a'.repeat(64),
@@ -55,18 +61,41 @@ const { chromium } = require('playwright');
               invite_days: 7,
               register_url: `${origin}/#/register?code={code}`,
               debug_until: 0,
+              access_enabled: access,
+              mail_enabled: access,
+              sync_minutes: 5,
+              account_id: access ? 'c'.repeat(32) : '',
+              list_id: access ? originalList.id : '',
+              list_name: access ? originalList.name : '',
+            },
+            cloudflare: {
+              email_verify: true,
+              has_token: access,
+              last_sync: access ? 1700000000 : null,
+              count: 42,
+              added: 4,
+              removed: 2,
             },
             durations: { month: '1 个月', three_years: '3 年' },
             plans: [{ id: 1, name: '亲友套餐', transfer_enable: 100, group_id: 1 }],
             readiness: [],
-            telegram: { connected: false },
+            telegram: {
+              connected: true,
+              owner_id: 'synthetic-owner',
+              webhook_url: 'https://old.example.test/api/v1/friend-invite/telegram',
+              default_webhook_url:
+                'https://panel.team.example.test/xboard/api/v1/friend-invite/telegram',
+              webhook_revision: 'b'.repeat(64),
+            },
             page: Number(target.searchParams.get('page') || 1),
             status: target.searchParams.get('status') || 'all',
             page_size: 20,
             total: 1,
             stats: { pending: 1, used: 0, expired: 0, revoked: 0 },
-            invitations: [invitation],
+            invitations: [{ ...invitation, mail_status: access ? 'failed' : 'off' }],
           };
+        if (name === 'lists') data = { lists: [originalList, selectedList] };
+        if (name === 'preview') data = { count: 43, added: 4, removed: 3, kept: 39 };
         if (name === 'create') {
           const payload = req.postDataJSON();
           if (++creates === 1) {
@@ -95,11 +124,20 @@ const { chromium } = require('playwright');
     });
     await p.goto(`${origin}/plugins/friend_invite/console.html`);
     const heading = (name) => p.getByRole('heading', { name, exact: true });
-    const fit = async () =>
+    const fit = async () => {
       assert.equal(
         await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
         true,
       );
+      assert.equal(
+        await p.evaluate(() =>
+          [...document.querySelectorAll('dialog[open]')].every(
+            (node) => node.scrollWidth <= node.clientWidth,
+          ),
+        ),
+        true,
+      );
+    };
     await heading('邀请').waitFor();
     await p.getByText(invitation.note, { exact: true }).waitFor();
     assert.equal(await p.evaluate(() => Boolean(window.Kit)), true);
@@ -123,6 +161,44 @@ const { chromium } = require('playwright');
       await fit();
     }
     assert.ok(seen.includes('preflight'));
+    await p.locator('a[href="#telegram"]').click();
+    const help = p.getByRole('button', { name: '主站回调设置帮助' });
+    const callback = p.locator('.friend-webhook');
+    await callback.getByText('待同步', { exact: true }).waitFor();
+    assert.equal(await p.locator('[name=webhook_domain]').count(), 0);
+    assert.equal(await callback.locator('input,textarea').count(), 0);
+    const pathValue = '/xboard/api/v1/friend-invite/telegram';
+    const targetUrl = 'https://panel.team.example.test' + pathValue;
+    await callback.getByText(targetUrl, { exact: true }).waitFor();
+    const paste = async (name) => {
+      await callback.getByRole('button', { name, exact: true }).click();
+      await p.locator('.kit-toast').last().waitFor();
+      return p.evaluate(() => navigator.clipboard.readText());
+    };
+    assert.equal(await paste('复制回调 URL'), targetUrl);
+    await help.press('Enter');
+    assert.equal(await paste('复制路径'), pathValue);
+    const rule = await paste('复制 WAF 规则');
+    assert.equal(rule, await p.getByLabel('WAF 阻止规则').textContent());
+    assert.ok(rule.includes('http.host eq "panel.team.example.test"'));
+    assert.ok(rule.includes('http.request.uri.path eq "' + pathValue + '"'));
+    assert.ok(!rule.includes('old.example.test'));
+    await p.locator('.kit-toast').last().waitFor({ state: 'hidden' });
+    for (const width of [320, 390, 1280]) {
+      await p.setViewportSize({ width, height: width === 1280 ? 1220 : 844 });
+      await fit();
+      await callback.screenshot({ path: path.join(runtime, `webhook-help-${width}.png`) });
+    }
+    await p.getByRole('button', { name: '收起帮助' }).click();
+    assert.equal(await help.getAttribute('aria-expanded'), 'false');
+    assert.equal(await help.evaluate((node) => node === document.activeElement), true);
+    await callback.screenshot({ path: path.join(runtime, 'webhook-target.png') });
+    await p.getByRole('button', { name: '切换到主站回调地址' }).click();
+    await p.getByRole('dialog').getByText(targetUrl, { exact: true }).waitFor();
+    await p.getByRole('button', { name: '取消', exact: true }).click();
+    assert.equal(seen.includes('webhook'), false);
+    await p.setViewportSize({ width: 390, height: 844 });
+    await p.locator('a[href="#invites"]').click();
     await p.getByRole('button', { name: '创建邀请', exact: true }).click();
     const dialog = p.getByRole('dialog');
     await dialog.locator('[name="duration"]').selectOption('three_years');
@@ -136,12 +212,52 @@ const { chromium } = require('playwright');
     await dialog.getByRole('button', { name: '复制链接' }).click();
     assert.equal(await p.evaluate(() => navigator.clipboard.readText()), url);
     await p.screenshot({ path: path.join(runtime, 'mobile.png'), fullPage: true });
+    await dialog.getByText('关闭', { exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    access = true;
+    await p.locator('a[href="#settings"]').click();
+    await p.getByText('上次成功', { exact: false }).waitFor();
+    await p.getByText('已复制', { exact: true }).waitFor({ state: 'hidden' });
+    await p.setViewportSize({ width: 1280, height: 1560 });
+    await fit();
+    await p.screenshot({ path: path.join(runtime, 'access-desktop.png'), fullPage: true });
+    await p.setViewportSize({ width: 320, height: 820 });
+    await fit();
+    await p.screenshot({ path: path.join(runtime, 'access-mobile.png'), fullPage: true });
+    await p.getByRole('button', { name: '预览同步' }).click();
+    await dialog.getByText(originalList.name, { exact: false }).waitFor();
+    await fit();
+    await dialog.getByText('关闭预览').click();
+    await p.getByRole('button', { name: '测试连接' }).click();
+    await p.getByText(/连接成功/).waitFor();
+    await p.locator('[name=list_id]').selectOption(selectedList.id);
+    await p.getByRole('button', { name: '保存设置' }).click();
+    await dialog.getByText('确认保存并同步').waitFor();
+    await fit();
+    await dialog.getByText('取消').click();
+    assert.equal(seen.includes('settings'), false);
+    await p.getByRole('button', { name: '重载设置' }).click();
+    await dialog.getByText('丢弃草稿并重载').click();
+    await p.getByText('有未保存的设置').waitFor({ state: 'hidden' });
+    await p.locator('a[href="#invites"]').click();
+    await p.getByText('邮件发送失败，请手动分享').waitFor();
+    await p.getByRole('button', { name: '创建邀请', exact: true }).click();
+    await dialog.getByText('受邀邮箱（必填）').waitFor();
+    await fit();
+    await dialog.getByRole('button', { name: '生成邀请' }).click();
+    assert.equal(
+      await dialog.locator('[name=email]').evaluate((input) => input.validity.valueMissing),
+      true,
+    );
+    assert.equal(creates, 2);
     await p.evaluate(() => localStorage.removeItem('XBOARD_ACCESS_TOKEN'));
     await heading('需要管理员登录').waitFor();
     assert.equal(await p.getByRole('dialog').count(), 0);
     assert.equal(await p.getByText(invitation.note, { exact: true }).count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS: real Chromium, four pages, 1280px/390px, dialog retry and copy, login loss');
+    console.log(
+      'PASS: real Chromium, four pages, 1280px/390px/320px, Access preview, mail, retry and copy, login loss',
+    );
   } finally {
     await browser.close();
   }

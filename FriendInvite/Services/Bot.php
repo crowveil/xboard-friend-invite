@@ -12,6 +12,8 @@ final class Bot
 
     private const MENU_NOTE_WARNING = '这个备注和菜单名称相同，请换一个备注。';
 
+    private const EMAIL_IN_NOTE = '/[^\s@]+@[^\s@]+\.[^\s@]+/u';
+
     public static function receive(array $u): void
     {
         $s = Store::read('bot');
@@ -109,8 +111,8 @@ final class Bot
         if ($new || $recent) {
             $id = self::activeId($s);
             $draft = $id !== '' ? Store::read('draft:'.$id) : [];
-            if (self::validDraft($s, $draft) && ($draft['note'] ?? '') === '') {
-                self::saveNote($key, $s, $action);
+            if (self::validDraft($s, $draft) && (($draft['note'] ?? '') === '' || self::needsEmail($draft))) {
+                self::saveText($key, $s, $action);
 
                 return;
             }
@@ -122,7 +124,8 @@ final class Bot
             self::cancelDraft($s);
             self::menu($key, $s, '已取消当前邀请操作。');
         } elseif ((!$callback && in_array($action, ['/start', '/help'], true)) || ($callback && $action === 'home')) {
-            self::menu($key, $s, '好友邀请：填写备注、选择套餐和期限，即可生成一次性注册链接。', true);
+            $fields = Settings::requiresEmail() ? '备注和受邀邮箱' : '备注';
+            self::menu($key, $s, '好友邀请：填写'.$fields.'、选择套餐和期限，即可生成一次性注册链接。', true);
         } elseif ($new || ($callback && $action === 'new') || (!$callback && ($action === '/new' || str_starts_with($action, '/new ')))) {
             self::startDraft($key, $s, str_starts_with($action, '/new ') ? self::note(substr($action, 5)) : '');
         } elseif ($callback && $action === 'repeat') {
@@ -140,33 +143,61 @@ final class Bot
                 Invitations::revoke($m[2], (int) $s['admin_id']);
             }
             self::show($key, $s, self::invitation($s, $m[2]));
-        } elseif ($callback && preg_match('/^(resume|pg|p|t|make):([a-f0-9]{32})(?::([a-z0-9_]+))?$/D', $action, $m)) {
+        } elseif ($callback && preg_match('/^(resume|email|pg|p|t|make):([a-f0-9]{32})(?::([a-z0-9_]+))?$/D', $action, $m)) {
             self::draftAction($key, $s, $m[2], $m[1], $m[3] ?? '');
         } elseif (!$callback && !str_starts_with($action, '/')) {
-            self::saveNote($key, $s, $action);
+            self::saveText($key, $s, $action);
         } else {
             self::menu($key, $s, '点「'.BotMenu::LABELS['new'].'」或「'.BotMenu::LABELS['recent'].'」开始，发送 /cancel 可取消。', true);
         }
     }
 
-    private static function saveNote(string $key, array $s, string $text): void
+    private static function needsEmail(array $draft): bool
+    {
+        return empty($draft['email']) && Settings::requiresEmail();
+    }
+
+    private static function emailHint(): string
+    {
+        $config = Settings::get();
+        $actions = [];
+        if ($config['access_enabled']) {
+            $actions[] = '同步访问白名单';
+        }
+        if ($config['mail_enabled']) {
+            $actions[] = '发送邀请邮件';
+        }
+
+        return $actions ? '创建时将自动'.implode('并', $actions).'。' : '';
+    }
+
+    private static function saveText(string $key, array $s, string $text): void
     {
         $id = self::activeId($s);
         $draft = self::draft($s, $id, true);
-        if (trim((string) ($draft['note'] ?? '')) !== '') {
+        if (($draft['note'] ?? '') === '') {
+            if (BotMenu::reserved($text, (int) $s['admin_id'])) {
+                self::prompt($key, $s, $id, self::MENU_NOTE_WARNING);
+
+                return;
+            }
+            $draft['note'] = self::note($text);
+        } elseif (self::needsEmail($draft)) {
+            try {
+                $draft['email'] = Invitations::validateEmail($text);
+            } catch (Failure $e) {
+                self::prompt($key, $s, $id, $e->reason.'。请重新发送受邀邮箱，或取消本次邀请。');
+
+                return;
+            }
+        } else {
             throw new Failure('备注已填写，请继续选择套餐和期限，或发送 /cancel 取消。');
         }
-        if (BotMenu::reserved($text, (int) $s['admin_id'])) {
-            self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
-
-            return;
-        }
-        $draft['note'] = self::note($text);
-        if (($draft['mode'] ?? 'new') === 'repeat') {
+        if (($draft['mode'] ?? 'new') === 'repeat' && !self::needsEmail($draft)) {
             self::create($key, $s, $id, $draft);
         } else {
             Store::put('draft:'.$id, $draft);
-            self::catalog($key, $s, $id, 0);
+            self::resume($key, $s, $id, $draft);
         }
     }
 
@@ -192,7 +223,7 @@ final class Bot
                 if (($active['note'] ?? '') !== '') {
                     self::menu($key, $s, self::MENU_NOTE_WARNING.' 发送 /new 新备注可重新开始。', true);
                 } else {
-                    self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
+                    self::prompt($key, $s, $id, self::MENU_NOTE_WARNING);
                 }
 
                 return;
@@ -205,22 +236,32 @@ final class Bot
         Store::put('draft:'.$id, $draft);
         Store::put('draft:active:'.$s['owner_id'], ['draft_id' => $id]);
         if ($collision) {
-            self::notePrompt($key, $s, $id, self::MENU_NOTE_WARNING);
+            self::prompt($key, $s, $id, self::MENU_NOTE_WARNING);
         } else {
             self::resume($key, $s, $id, $draft);
         }
     }
 
-    private static function notePrompt(string $key, array $s, string $id, string $text): void
+    private static function prompt(string $key, array $s, string $id, string $text): void
     {
         BotUi::render($s, $key, $text, [[self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)]]);
     }
 
     private static function resume(string $key, array $s, string $id, array $draft): void
     {
+        $repeat = ($draft['mode'] ?? 'new') === 'repeat';
         if ((string) ($draft['note'] ?? '') === '') {
-            $hint = ($draft['mode'] ?? 'new') === 'repeat' ? '将沿用上次的套餐和使用期限，收到新备注后即尝试生成。' : '填写后请选择赠送套餐。';
-            self::notePrompt($key, $s, $id, "请发送朋友的姓名／备注（必填，1–120 个字符）。\n{$hint}\n备注会写入 XBoard 用户管理，请在 20 分钟内完成。");
+            $hint = $repeat ? '将沿用上次的套餐和使用期限，收到新备注后即尝试生成。' : '填写后请选择赠送套餐。';
+            if (Settings::requiresEmail()) {
+                $hint = ($repeat ? '只沿用上次的套餐和使用期限。' : '').'下一步将单独填写受邀邮箱。';
+            }
+            self::prompt($key, $s, $id, "请发送朋友的姓名／备注（必填，1–120 个字符）。\n{$hint}\n备注会写入 XBoard 用户管理，请在 20 分钟内完成。");
+        } elseif (self::needsEmail($draft)) {
+            $hint = $repeat ? '收到有效邮箱后立即尝试生成邀请，请先核对地址。' : '请核对地址后单独发送。';
+            self::prompt($key, $s, $id, "请发送本次受邀邮箱（必填）。好友须使用该邮箱注册。\n".self::emailHint().$hint);
+        } elseif ($repeat) {
+            self::cancelDraft($s);
+            throw new Failure('邮箱设置已变化，请重新开始本次邀请。');
         } elseif (!empty($draft['duration'])) {
             self::confirm($key, $s, $id, $draft);
         } elseif (!empty($draft['plan_id'])) {
@@ -238,7 +279,11 @@ final class Bot
 
             return;
         }
-        if ($action === 'resume') {
+        if ($action === 'email') {
+            unset($d['email']);
+            Store::put('draft:'.$id, $d);
+        }
+        if ($action === 'resume' || $action === 'email' || self::needsEmail($d)) {
             self::resume($key, $s, $id, $d);
 
             return;
@@ -276,12 +321,64 @@ final class Bot
 
     private static function create(string $key, array $s, string $id, array $draft): void
     {
-        $invite = Invitations::create((int) $s['admin_id'], ['plan_id' => $draft['plan_id'], 'duration' => $draft['duration'], 'note' => $draft['note']], 'tg:'.$id);
+        // Commit the update ID and consume the draft before any external request.
+        // Replaying the bot transaction must never replay an Access write or email.
+        $binding = ['epoch' => $s['epoch'], 'owner_id' => $s['owner_id'], 'admin_id' => (int) $s['admin_id']];
         Store::put('draft:active:'.$s['owner_id'], []);
-        $draft['invitation_id'] = $invite['id'];
-        Store::put('draft:'.$id, $draft);
-        BotUi::remember($s, (int) $invite['plan_id'], $invite['duration']);
-        self::show($key, $s, $invite, true);
+        Store::put('draft:'.$id, []);
+        BotUi::render($s, $key.':creating', '正在创建邀请，请稍候。若未收到结果，请先查看最近邀请。', []);
+        DB::afterCommit(fn () => self::submit($key, $binding, $id, $draft));
+    }
+
+    private static function sameBinding(array $s, array $binding): bool
+    {
+        return !empty($s['connected']) && empty($s['pending']) && $s['epoch'] === $binding['epoch']
+            && $s['owner_id'] === $binding['owner_id'] && (int) $s['admin_id'] === $binding['admin_id'];
+    }
+
+    /** Called inside the final invitation transaction after external checks. */
+    public static function assertBinding(array $binding): void
+    {
+        $value = DB::table('friend_invite_state')->where('key', 'bot')->lockForUpdate()->value('value');
+        if (!self::sameBinding(Store::unpack($value), $binding)) {
+            throw new Failure('机器人绑定已变化，请重新创建邀请。', 409);
+        }
+    }
+
+    private static function submit(string $key, array $binding, string $id, array $draft): void
+    {
+        $error = null;
+        try {
+            $invite = Invitations::create($binding['admin_id'], [
+                'plan_id' => $draft['plan_id'], 'duration' => $draft['duration'], 'note' => $draft['note'],
+                'email' => $draft['email'] ?? '', 'telegram_binding' => $binding,
+            ], 'tg:'.$id);
+            $draft['invitation_id'] = $invite['id'];
+        } catch (Failure $e) {
+            $error = str_contains($e->reason, '创建失败') ? $e->reason : '邀请创建失败。'.$e->reason;
+        } catch (\Throwable $e) {
+            Diagnostics::failure('TELEGRAM_INVITE_FAILED', $e);
+            $error = '邀请结果未确认，请先查看最近邀请。';
+        }
+        unset($draft['email']);
+        Store::locked('bot', function ($s) use ($key, $binding, $id, $draft, $error) {
+            if (!self::sameBinding($s, $binding) || !Settings::enabled()
+                || !User::where('id', $binding['admin_id'])->where('is_admin', true)->where('banned', false)->exists()) {
+                return;
+            }
+            if ($error === null) {
+                Store::put('draft:'.$id, $draft);
+            }
+            // The administrator may already have moved to another screen.
+            if (!BotUi::showing($s, $key.':creating')) {
+                Outbox::enqueue($key, 'sendMessage', ['chat_id' => $s['owner_id'], 'text' => $error ?? '邀请已生成，请在最近邀请中查看。']);
+            } elseif ($error !== null) {
+                self::menu($key, $s, $error);
+            } else {
+                BotUi::remember($s, (int) $draft['plan_id'], $draft['duration']);
+                self::show($key, $s, self::invitation($s, $draft['invitation_id']), true);
+            }
+        });
     }
 
     private static function note(string $value): string
@@ -289,6 +386,9 @@ final class Bot
         $note = BotMenu::trimText($value);
         if ($note === '' || mb_strlen($note) > 120 || preg_match('/[\x00-\x1f\x7f]/', $note)) {
             throw new Failure('请发送 1–120 个字符的单行姓名／备注，不能留空；发送 /cancel 可取消。');
+        }
+        if (preg_match(self::EMAIL_IN_NOTE, $note) && Settings::requiresEmail()) {
+            throw new Failure('请先单独发送姓名／备注，下一步再发受邀邮箱。');
         }
 
         return $note;
@@ -322,6 +422,7 @@ final class Bot
             $draft = Store::read('draft:'.$id);
             if (self::validDraft($s, $draft) && empty($draft['invitation_id'])) {
                 $draft['expires_at'] = 0;
+                unset($draft['email']);
                 Store::put('draft:'.$id, $draft);
             }
         }
@@ -366,7 +467,13 @@ final class Bot
     {
         $plan = Plan::find($draft['plan_id'])?->name ?? '已删除';
         $text = '姓名／备注：'.$draft['note']."\n套餐：".$plan.'；期限：'.Duration::OPTIONS[$draft['duration']].'。邀请 '.Settings::get()['invite_days'].' 天内有效，仅限一个新账号。';
-        BotUi::render($s, $key, $text, [[self::button(BotMenu::LABELS['confirm'], 'make:'.$id)], [self::button(BotMenu::LABELS['reselect'], 'pg:'.$id.':0'), self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)]]);
+        $buttons = [[self::button(BotMenu::LABELS['confirm'], 'make:'.$id)]];
+        if (!empty($draft['email'])) {
+            $text .= "\n已填写受邀邮箱，请核对你发送的地址。".self::emailHint();
+            $buttons[] = [self::button(BotMenu::LABELS['edit_email'], 'email:'.$id)];
+        }
+        $buttons[] = [self::button(BotMenu::LABELS['reselect'], 'pg:'.$id.':0'), self::button(BotMenu::LABELS['cancel'], 'cancel:'.$id)];
+        BotUi::render($s, $key, $text, $buttons);
     }
 
     private static function listing(string $key, array $s, string $status, int $page): void
@@ -421,12 +528,19 @@ final class Bot
         $buttons = [];
         $text = '套餐：'.$p['plan_name']."\n使用期限：".$p['duration_label'].'（领取起算）';
         if ($p['url']) {
+            if (!empty($p['email'])) {
+                $text .= "\n请使用受邀邮箱注册。";
+            }
             $text .= "\n邀请有效至：".gmdate('Y-m-d H:i:s', (int) $p['expires_at'])." UTC\n一次性注册链接：\n".$p['url'];
             if (mb_strlen($p['url']) <= 256) {
                 $buttons[] = [['text' => BotMenu::LABELS['copy'], 'copy_text' => ['text' => $p['url']]]];
             }
             // Keep the notice in button text, leaving the body ready to forward.
             $buttons[] = [self::button(BotMenu::LABELS['forward_help'], 'forward_help')];
+            $mail = BotMenu::LABELS['mail_'.($p['mail_status'] ?? 'off')] ?? null;
+            if ($mail !== null) {
+                $buttons[] = [self::button($mail, 'view:'.$p['id'])];
+            }
         } else {
             $text .= "\n状态：".self::STATES[$p['state']];
         }
@@ -438,7 +552,7 @@ final class Bot
         }
         $status = $p['state'] === 'revoked' ? 'expired' : $p['state'];
         $buttons[] = [self::button(BotMenu::LABELS['recent'], 'list:'.$status.':1'), self::button(BotMenu::LABELS['home'], 'home')];
-        BotUi::render($s, $key, $text, $buttons);
+        BotUi::render($s, $key, $text, $buttons, $p['url'] ? $p['id'] : null);
     }
 
     public static function notifyClaim(object $invite, User $user): void
@@ -448,7 +562,8 @@ final class Bot
             return;
         }
         $d = Store::unpack($invite->details);
-        $text = '好友邀请已领取：'.($d['note'] ?: '未填写备注').'；套餐 '.(Plan::find($invite->plan_id)?->name ?? '').'；期限 '.Duration::OPTIONS[$invite->duration].'。领取账号可在后台查看。';
+        $note = preg_match(self::EMAIL_IN_NOTE, $d['note']) ? '备注含邮箱，已隐藏' : $d['note'];
+        $text = '好友邀请已领取：'.($note ?: '未填写备注').'；套餐 '.(Plan::find($invite->plan_id)?->name ?? '').'；期限 '.Duration::OPTIONS[$invite->duration].'。领取账号可在后台查看。';
         Outbox::enqueue('claim:'.$invite->id, 'sendMessage', ['chat_id' => $s['owner_id'], 'text' => $text, 'link_preview_options' => ['is_disabled' => true]]);
     }
 }

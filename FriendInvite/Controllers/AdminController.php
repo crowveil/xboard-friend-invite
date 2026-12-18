@@ -5,7 +5,7 @@ namespace Plugin\FriendInvite\Controllers;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Validation\ValidationException;
-use Plugin\FriendInvite\Services\{ConsoleAccess, Diagnostics, Duration, Failure, Invitations, NativeConfig, Outbox, Runtime, Settings, Telegram};
+use Plugin\FriendInvite\Services\{AccessSync, ConsoleAccess, Diagnostics, Duration, Failure, Invitations, NativeConfig, Outbox, Runtime, Settings, Telegram};
 
 final class AdminController
 {
@@ -64,8 +64,10 @@ final class AdminController
             $size = 20;
             $now = now()->timestamp;
             $result = Invitations::page(null, $status, $page, $size, $now);
-            return ['config' => $c, 'revision' => $revision, 'durations' => Duration::OPTIONS, 'plans' => Settings::plans(),
-                'readiness' => Settings::readiness(), 'telegram' => Telegram::summary(), 'page' => $page, 'total' => $result['total'],
+            return ['config' => $c, 'cloudflare' => AccessSync::status(), 'revision' => $revision, 'durations' => Duration::OPTIONS, 'plans' => Settings::plans(),
+                'readiness' => Settings::readiness(), 'telegram' => Telegram::summary() + [
+                    'default_webhook_url' => Telegram::defaultWebhook(),
+                ], 'page' => $page, 'total' => $result['total'],
                 'invitations' => array_map(fn ($row) => Invitations::present($row, $now), $result['rows']),
                 'page_size' => $size, 'status' => $status, 'stats' => Invitations::counts(null, $now)];
         });
@@ -74,10 +76,55 @@ final class AdminController
     public function save(Request $request)
     {
         return $this->action(function () use ($request) {
-            $data = $request->validate(['accepting' => 'required|boolean', 'plan_ids' => 'present|array', 'plan_ids.*' => 'integer|min:1', 'invite_days' => 'required|integer|min:1|max:90', 'register_url' => 'required|string|max:1000', 'revision' => 'required|string|size:64']);
+            $data = $request->validate(['accepting' => 'required|boolean', 'plan_ids' => 'present|array', 'plan_ids.*' => 'integer|min:1', 'invite_days' => 'required|integer|min:1|max:90', 'register_url' => 'required|string|max:1000', 'revision' => 'required|string|size:64',
+                'access_enabled' => 'sometimes|required|boolean', 'mail_enabled' => 'sometimes|required|boolean',
+                'sync_minutes' => 'sometimes|required|integer|min:1|max:1440', 'account_id' => 'nullable|string|max:32',
+                'api_token' => 'nullable|string|max:512', 'list_id' => 'nullable|string|max:36']);
             $saved = Settings::save($data, $data['revision']);
             return ['ok' => true, 'revision' => Settings::revision($saved)];
         });
+    }
+
+    private function cloudflare(Request $request, string $operation)
+    {
+        return $this->action(function () use ($request, $operation) {
+            $rules = ['account_id' => 'required|string|size:32', 'api_token' => 'nullable|string|max:512'];
+            if ($operation === 'create') {
+                $rules['name'] = 'required|string|max:100';
+            } elseif ($operation === 'preview') {
+                $rules += ['list_id' => 'required|string|size:36', 'accepting' => 'required|boolean',
+                    'plan_ids' => 'sometimes|array', 'plan_ids.*' => 'integer|min:1'];
+            }
+            $input = $request->validate($rules);
+            $client = AccessSync::client(AccessSync::credentials($input));
+            return match ($operation) {
+                'lists' => ['lists' => $client->lists()],
+                'create' => ['list' => $client->create($input['name'])],
+                'preview' => AccessSync::preview($client, $input['list_id'], [
+                    'accepting' => (bool) $input['accepting'], 'plan_ids' => $input['plan_ids'] ?? Settings::get()['plan_ids'],
+                ]),
+            };
+        });
+    }
+
+    public function cloudflareLists(Request $request)
+    {
+        return $this->cloudflare($request, 'lists');
+    }
+
+    public function cloudflareCreate(Request $request)
+    {
+        return $this->cloudflare($request, 'create');
+    }
+
+    public function cloudflarePreview(Request $request)
+    {
+        return $this->cloudflare($request, 'preview');
+    }
+
+    public function cloudflareSync()
+    {
+        return $this->action(fn () => ['cloudflare' => AccessSync::run()]);
     }
 
     public function create(Request $request)
@@ -111,9 +158,12 @@ final class AdminController
         return $this->action(fn () => Runtime::check());
     }
 
-    public function recover()
+    public function recover(Request $request)
     {
-        return $this->action(fn () => ['telegram' => Telegram::recover()], true);
+        return $this->action(function () use ($request) {
+            $v = $request->validate(['revision' => 'sometimes|required|string|size:64']);
+            return ['telegram' => Telegram::recover($v['revision'] ?? null)];
+        }, true);
     }
 
     public function forget(Request $request)
@@ -141,8 +191,25 @@ final class AdminController
     public function connect(Request $request)
     {
         return $this->action(function () use ($request) {
-            $v = $request->validate(['token' => 'required|string|max:240']);
-            return ['telegram' => Telegram::connect(trim($v['token']), NativeConfig::origin($request))];
+            $v = $request->validate(['token' => 'required|string|max:240', 'expected_url' => 'required|string|max:320', 'webhook_domain' => 'missing']);
+            return ['telegram' => Telegram::connect(trim($v['token']), $v['expected_url'])];
+        }, true);
+    }
+
+    public function changeWebhook(Request $request)
+    {
+        return $this->action(function () use ($request) {
+            $v = $request->validate(['expected_url' => 'required|string|max:320', 'webhook_domain' => 'missing',
+                'revision' => 'required|string|size:64', 'confirm' => 'required|accepted']);
+            return ['telegram' => Telegram::changeWebhook($v['expected_url'], $v['revision'])];
+        }, true);
+    }
+
+    public function restoreWebhook(Request $request)
+    {
+        return $this->action(function () use ($request) {
+            $v = $request->validate(['revision' => 'required|string|size:64', 'confirm' => 'required|accepted']);
+            return ['telegram' => Telegram::restoreWebhook($v['revision'])];
         }, true);
     }
 

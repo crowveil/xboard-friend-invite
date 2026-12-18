@@ -25,8 +25,8 @@ python3 tools/build.py --check --package
 
    | 字段              | 填写内容                                    |
    | ----------------- | ------------------------------------------- |
-   | `version`         | `0.2.0`                                     |
-   | `confirmation`    | `PUBLISH v0.2.0`                            |
+   | `version`         | `0.3.0`                                     |
+   | `confirmation`    | `PUBLISH v0.3.0`                            |
    | `expected_commit` | 已通过 Tests 的 `main` 提交的完整 40 位 SHA |
 
 3. Release 核对提交、版本、提交人及该提交最近一次 `main` 推送测试的结果，构建并校验附件。工作流创建标签和草稿，上传并重新下载附件核对 SHA-256，随后公开发布。管理员下载 `FriendInvite-<版本>.zip`，开发者下载 `xboard-friend-invite-<版本>-source.zip`，两个 ZIP 共用一份 `SHA256SUMS`。
@@ -39,7 +39,7 @@ python3 tools/build.py --check --package
 bash publish.sh --check
 ```
 
-本版说明可直接阅读 [v0.2.0](releases/v0.2.0.md)。`--check` 在临时仓库中把源码白名单应用到发布基准，展示将要提交的差异，并检查账号、远端和版本。审阅后执行 `bash publish.sh` 并输入对应的 `PUBLISH v<版本>`，脚本才提交并推送，等待 Tests 成功后触发 Release。
+本版说明可直接阅读 [v0.3.0](releases/v0.3.0.md)。`--check` 在临时仓库中把源码白名单应用到发布基准，展示将要提交的差异，并检查账号、远端和版本。审阅后执行 `bash publish.sh` 并输入对应的 `PUBLISH v<版本>`，脚本才提交并推送，等待 Tests 成功后触发 Release。
 
 ## 中断与重试
 

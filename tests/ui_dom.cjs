@@ -6,7 +6,7 @@ const { JSDOM } = require('jsdom');
 const root = path.join(__dirname, '../FriendInvite/resources/assets');
 const tokenKey = 'XBOARD_ACCESS_TOKEN';
 const session = {
-  version: '0.2.0',
+  version: '0.3.0',
   capabilities: { kit_console: true },
   summary: { accepting: true, invitations: 42, telegram_connected: false },
 };

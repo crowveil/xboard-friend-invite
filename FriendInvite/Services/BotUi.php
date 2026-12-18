@@ -61,7 +61,7 @@ final class BotUi
         ], ['kind' => 'keyboard', 'revision' => $revision]);
     }
 
-    public static function render(array $binding, string $key, string $text, array $buttons): void
+    public static function render(array $binding, string $key, string $text, array $buttons, ?string $linkId = null): void
     {
         $ui = self::state($binding);
         $ui['revision']++;
@@ -85,7 +85,7 @@ final class BotUi
             'text' => $text,
             'link_preview_options' => ['is_disabled' => true],
             'reply_markup' => ['inline_keyboard' => $buttons],
-        ], ['kind' => 'screen', 'revision' => $ui['revision']]);
+        ], ['kind' => 'screen', 'revision' => $ui['revision'], 'link_id' => $linkId]);
     }
 
     private static function prefix(int $revision): string
@@ -120,6 +120,11 @@ final class BotUi
         return self::state($binding)['last'];
     }
 
+    public static function showing(array $binding, string $key): bool
+    {
+        return (self::state($binding)['screen_key'] ?? null) === $key;
+    }
+
     public static function remember(array $binding, int $planId, string $duration): void
     {
         $ui = self::state($binding);
@@ -147,6 +152,12 @@ final class BotUi
         }
         if ($task['kind'] !== 'screen' || $task['revision'] !== $ui['revision'] || $task['revision'] <= $ui['delivered_revision']) {
             return;
+        }
+        // An email recipient may have claimed the link while Telegram delivery was delayed.
+        if (isset($task['link_id']) && !Invitations::table()->where('id', $task['link_id'])->where('created_by', $binding['admin_id'])
+            ->whereNull('used_by')->where('revoked', false)->where('expires_at', '>', now()->timestamp)->exists()) {
+            $data['text'] = '此邀请已不可领取，请查看最近邀请。';
+            $data['reply_markup']['inline_keyboard'] = [[['text' => BotMenu::LABELS['recent'], 'callback_data' => self::prefix($ui['revision']).'recent']]];
         }
 
         if ($ui['message_id'] !== null) {

@@ -11,7 +11,15 @@ final class Settings
 
     public static function defaults(): array
     {
-        return ['accepting' => false, 'plan_ids' => [], 'invite_days' => 7, 'register_url' => '', 'debug_until' => 0];
+        return ['accepting' => false, 'plan_ids' => [], 'invite_days' => 7, 'register_url' => '', 'debug_until' => 0,
+            'access_enabled' => false, 'mail_enabled' => false, 'sync_minutes' => 5,
+            'account_id' => '', 'list_id' => '', 'list_name' => ''];
+    }
+
+    public static function requiresEmail(?array $config = null): bool
+    {
+        $config ??= self::get();
+        return $config['access_enabled'] || $config['mail_enabled'];
     }
 
     public static function get(): array
@@ -54,16 +62,45 @@ final class Settings
     }
     public static function save(array $input, ?string $revision = null): array
     {
-        return Store::locked('settings', function () use ($input, $revision) {
-            if ($revision !== null && !hash_equals(self::revision(), $revision)) {
+        return ConsoleAccess::synchronize(function () use ($input, $revision) {
+            $current = self::get();
+            if ($revision !== null && !hash_equals(self::revision($current), $revision)) {
                 throw new Failure('设置已被其他操作修改，请重新加载后保存', 409);
             }
-            return self::writeSettings($input);
+            $next = self::validated($current, $input);
+            $auth = null;
+            $status = null;
+            if ($next['access_enabled']) {
+                $auth = AccessSync::credentials($input + $current);
+                $next['account_id'] = $auth['account_id'];
+                $next['list_id'] = trim((string) ($input['list_id'] ?? $current['list_id']));
+                if (!$current['access_enabled'] || $next['account_id'] !== $current['account_id']
+                    || $next['list_id'] !== $current['list_id'] || !empty($input['api_token'])) {
+                    $client = AccessSync::client($auth);
+                    $next['list_name'] = $client->name($next['list_id']);
+                    $status = AccessSync::apply($client, $next);
+                    $next['binding_revision'] = bin2hex(random_bytes(8));
+                } elseif ($next['accepting'] !== $current['accepting'] || $next['plan_ids'] !== $current['plan_ids']) {
+                    // Pausing registration must still work during a provider outage.
+                    $status = array_replace(Store::read('sync'), ['last_attempt' => null]);
+                }
+            }
+            return Store::locked('settings', function () use ($next, $auth, $status) {
+                $next['debug_until'] = self::get()['debug_until'];
+                if ($auth !== null) {
+                    Store::put('cloudflare', $auth);
+                }
+                if ($status !== null) {
+                    Store::put('sync', $status);
+                }
+                Store::put('settings', $next);
+                Diagnostics::record('SETTINGS_SAVED');
+                return $next;
+            });
         });
     }
-    private static function writeSettings(array $input): array
+    private static function validated(array $c, array $input): array
     {
-        $c = self::get();
         $ids = array_values(array_unique(array_map('intval', $input['plan_ids'] ?? [])));
         if (count($ids) !== Plan::whereIn('id', $ids)->count()) {
             throw new Failure('套餐不存在，请刷新页面');
@@ -82,8 +119,18 @@ final class Settings
             throw new Failure('请先完成注册设置并选择允许赠送的套餐');
         }
         $c = array_replace($c, ['accepting' => $accepting, 'plan_ids' => $ids, 'invite_days' => $days, 'register_url' => $url]);
-        Store::put('settings', $c);
-        Diagnostics::record('SETTINGS_SAVED');
+        $enabling = false;
+        foreach (['access_enabled', 'mail_enabled'] as $switch) {
+            $enabling = $enabling || (!$c[$switch] && !empty($input[$switch]));
+            $c[$switch] = (bool) ($input[$switch] ?? $c[$switch]);
+        }
+        $c['sync_minutes'] = (int) ($input['sync_minutes'] ?? $c['sync_minutes']);
+        if ($c['sync_minutes'] < 1 || $c['sync_minutes'] > 1440) {
+            throw new Failure('同步间隔应为 1 至 1440 分钟');
+        }
+        if (($accepting || $enabling) && self::requiresEmail($c) && !admin_setting('email_verify', false)) {
+            throw new Failure('使用名单联动或邀请邮件前，请在 XBoard 开启邮箱验证');
+        }
         return $c;
     }
 

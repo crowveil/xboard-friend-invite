@@ -11,6 +11,35 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+.friend-invite-status {
+  display: grid;
+  gap: 4px;
+  justify-items: start;
+}
+.friend-sync {
+  display: flex;
+  align-items: center;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+.friend-sync + .banner {
+  margin-top: 8px;
+}
+.friend-form-fields .field {
+  min-width: 0;
+}
+.friend-form-fields .card.stack > h2 + * {
+  margin-top: 0;
+}
+.stack > [role='status']:empty {
+  display: none;
+}
+dialog .dialog-body form {
+  padding: 0;
+}
+dialog .dialog-actions {
+  flex-wrap: wrap;
+}
 .friend-form-fields {
   border: 0;
   padding: 0;
@@ -20,15 +49,77 @@
 .friend-dialog-secret {
   width: 100%;
 }
+.friend-webhook-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.friend-webhook-target .field {
+  min-width: 0;
+  flex: 1 1 300px;
+  font-size: 13px;
+}
+.friend-webhook .friend-details {
+  user-select: all;
+}
+.friend-webhook-question {
+  padding: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1;
+  color: var(--info);
+}
+.friend-webhook-question[aria-expanded='true'] {
+  border-color: var(--info);
+  background: var(--info-wash);
+}
+.friend-webhook-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 4px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-field);
+  background: var(--background);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.friend-webhook-guide pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  line-height: 1.55;
+  font-size: 12px;
+}
+.friend-webhook-guide pre,
+.friend-webhook-guide > code {
+  user-select: all;
+}
+.friend-webhook-guide > button {
+  justify-self: end;
+}
 .friend-details {
   margin: 0;
   overflow-wrap: anywhere;
 }
-.friend-message-id {
+.friend-message-id,
+.stat .hint {
   overflow-wrap: anywhere;
 }
 @media (max-width: 600px) {
   .friend-invite-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  dialog .stat {
+    padding: 10px;
+  }
+  dialog .stat strong {
+    font-size: 21px;
   }
 }

@@ -10,14 +10,16 @@ final class Runtime
     {
         $interfaces = [];
         $expected = [
-            Settings::class => ['revision' => 1, 'debug' => 1],
+            Settings::class => ['revision' => 1, 'debug' => 1, 'requiresEmail' => 1],
+            AccessSync::class => ['reconcile' => 2, 'run' => 1],
+            InvitationMail::class => ['deliver' => 1],
             Assets::class => ['publish' => 1, 'inspect' => 0],
-            ConsoleAccess::class => ['serialize' => 1],
+            ConsoleAccess::class => ['serialize' => 1, 'synchronize' => 1],
             Invitations::class => ['page' => 5, 'counts' => 2, 'present' => 2, 'revoke' => 2, 'create' => 3],
-            Bot::class => ['receive' => 1, 'notifyClaim' => 2],
-            BotUi::class => ['ensureKeyboard' => 1, 'render' => 4, 'deliver' => 2],
+            Bot::class => ['receive' => 1, 'notifyClaim' => 2, 'assertBinding' => 1],
+            BotUi::class => ['ensureKeyboard' => 1, 'render' => 5, 'showing' => 2, 'deliver' => 2],
             Outbox::class => ['enqueue' => 4],
-            Telegram::class => ['call' => 3, 'recover' => 0],
+            Telegram::class => ['call' => 3, 'defaultWebhook' => 0, 'connect' => 2, 'changeWebhook' => 2, 'restoreWebhook' => 1, 'recover' => 1],
             Diagnostics::class => ['failure' => 2],
         ];
         foreach ($expected as $class => $methods) {
